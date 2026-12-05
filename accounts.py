@@ -117,6 +117,8 @@ def identity(auth):
     return {'key': key, 'subject': subject, 'account_id': account_id, 'label': email or 'Saved account'}
 
 def codex_binary():
+    installed=LOCALDATA.parent/'Programs/OpenAI/Codex/bin/codex.exe'
+    if installed.is_file():return str(installed)
     root = APPDATA / 'npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe'
     if root.exists():
         return str(root)
@@ -514,8 +516,19 @@ def protect_backup(path, raw):
         kernel = ctypes.WinDLL('kernel32'); kernel.LocalFree.argtypes = [ctypes.c_void_p]
         kernel.LocalFree(ctypes.cast(output.data, ctypes.c_void_p))
 
+def codex_state_home(home):
+    home=plain_path(home)
+    try:settings=tomllib.loads((home/'config.toml').read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:settings={}
+    configured=settings.get('sqlite_home')
+    if configured is None:return home
+    path=plain_path(configured)
+    if not path.is_absolute():raise RuntimeError('Codex SQLite home is not an absolute path')
+    return path
+
+
 def read_goal(home, session_id):
-    database = plain_path(home) / 'goals_1.sqlite'
+    database = codex_state_home(home) / 'goals_1.sqlite'
     if not database.exists(): return None
     try:
         with database_connection(database.as_uri() + '?mode=ro', uri=True, timeout=2) as conn:
@@ -524,11 +537,13 @@ def read_goal(home, session_id):
             return dict(row) if row else None
     except sqlite3.Error as exc: raise RuntimeError('Goal state is unavailable; recovery is paused') from exc
 
-def transfer_goal(source_home, target_home, session_id):
-    source = plain_path(source_home) / 'goals_1.sqlite'
-    target = plain_path(target_home) / 'goals_1.sqlite'
+def transfer_goal(source_home, target_home, session_id, *, expected=None):
+    source = codex_state_home(source_home) / 'goals_1.sqlite'
+    target = codex_state_home(target_home) / 'goals_1.sqlite'
     if not source.exists() or source.resolve() == target.resolve(): return
     goal = read_goal(source_home, session_id)
+    if expected is not None and goal!=expected:
+        raise RuntimeError('The source Goal changed before it could be transferred')
     if not goal: return
     # Copy only this stopped session's Goal and preserve its exact accounting.
     with database_connection(source.as_uri() + '?mode=ro', uri=True) as old:
@@ -543,7 +558,13 @@ def transfer_goal(source_home, target_home, session_id):
                     new.execute('INSERT INTO _sqlx_migrations VALUES (' + ','.join('?' for _ in row) + ')', row)
             columns = [row[1] for row in new.execute('PRAGMA table_info(thread_goals)')]
             if set(columns) != set(goal): raise RuntimeError('Goal database version mismatch')
-            current = new.execute('SELECT goal_id,tokens_used FROM thread_goals WHERE thread_id=?', (session_id,)).fetchone()
-            if current and (current[0] != goal['goal_id'] or current[1] > goal['tokens_used']):
-                raise RuntimeError('The target contains a newer or different Goal')
+            new.row_factory=sqlite3.Row
+            row=new.execute('SELECT * FROM thread_goals WHERE thread_id=?',(session_id,)).fetchone()
+            if row:
+                current=dict(row)
+                fields=('goal_id','objective','token_budget','created_at_ms') if expected is not None else ('goal_id',)
+                if (any(current.get(k)!=goal.get(k) for k in fields)
+                        or any(current.get(k,0)>goal.get(k,0) for k in ('tokens_used','time_used_seconds','updated_at_ms'))
+                        or expected is not None and current.get('updated_at_ms')==goal.get('updated_at_ms') and current!=goal):
+                    raise RuntimeError('The target contains a newer or different Goal')
             new.execute('INSERT OR REPLACE INTO thread_goals ('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')', [goal[c] for c in columns])

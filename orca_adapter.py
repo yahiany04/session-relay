@@ -1,15 +1,44 @@
 from __future__ import annotations
 import json, os, pathlib, re, shutil, sqlite3, time, uuid
-from accounts import identity, protected_json, read_goal, transfer_goal, codex_binary, inherit_project_trust, database_connection, plain_path, LOCALDATA, load_json, atomic_json
+from accounts import identity, protected_json, read_goal, transfer_goal, codex_binary, inherit_project_trust, database_connection, plain_path, codex_state_home, LOCALDATA, load_json, atomic_json
 from local_rpc import OrcaRpc, RpcError
 from transcript import read_transcript, resume_arguments, permission_policy_equal, powershell_quote
 from recovery_policy import proxy_session, recovery_error
+
+class OrcaHandoffPending(RuntimeError):
+    pass
+
+
+class OrcaHandoffSuperseded(RuntimeError):
+    pass
+
 
 def write_accepted(result):
     send = result.get('send') or result
     settlement = send.get('writeSettlement')
     return send.get('accepted') is True and (settlement is None or
         isinstance(settlement, dict) and settlement.get('outcome') == 'accepted')
+
+def goal_progress_preserved(before, after):
+    if before is None or after is None:return before is None and after is None
+    return bool(before.get('goal_id') and
+        all(before.get(k)==after.get(k) for k in ('goal_id','objective','token_budget','created_at_ms')) and
+        all(isinstance(before.get(k),(int,float)) and isinstance(after.get(k),(int,float))
+            and after[k]>=before[k] for k in ('tokens_used','time_used_seconds')))
+
+
+def goal_owner_preserved(before, after):
+    if before is None or after is None:return before is None and after is None
+    return bool(before.get('goal_id') and
+        all(before.get(k)==after.get(k) for k in ('goal_id','objective','token_budget','created_at_ms'))
+        and all(isinstance(before.get(k),(int,float)) and isinstance(after.get(k),(int,float))
+            and after[k]>=before[k] for k in ('tokens_used','time_used_seconds')))
+
+
+def owned_goal_pause(expected, actual):
+    return bool(expected and actual and actual.get('status')=='paused'
+        and actual.get('updated_at_ms')==expected.get('updated_at_ms')
+        and goal_progress_preserved(expected,actual))
 
 def exited_pane(wait, terminal):
     return (isinstance(wait,dict) and wait.get('handle')==terminal and wait.get('condition')=='exit'
@@ -27,6 +56,10 @@ def idle_tui(screen):
     return bool(screen.get('source')=='screen' and not screen.get('draft')
         and re.search(r'^\s*[\u203a>]\s*(?:Ask Codex\b|$)',text,re.M)
         and not re.search(r'^[^A-Za-z0-9\n]*Working\s*\(',text,re.M))
+
+def quota_reminder(screen):
+    text='\n'.join(screen.get('tail',[]))
+    return all(marker in text for marker in ('Approaching rate limits','Keep current model','esc back'))
 
 def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=None):
     text = '\n'.join(screen.get('tail', []))
@@ -68,7 +101,7 @@ class OrcaAdapter:
             homes.update(s['home'] for s in live_rows if s.get('home'))
             saved={}
             for home in homes:
-                path=plain_path(home)/'state_5.sqlite'
+                path=codex_state_home(home)/'state_5.sqlite'
                 if not path.is_file():continue
                 try:
                     with database_connection(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=1) as conn:
@@ -140,17 +173,15 @@ class OrcaAdapter:
                     pty_id=tab.get('ptyId'), terminal=terminal.get('handle'), incarnation=terminal.get('incarnationId'),
                     connected=bool(terminal.get('connected')), supported=bool(terminal.get('handle')),
                     agent_state=state, agent_updated_at=agent.get('updatedAt'),
-                    _goal={k:goal.get(k) for k in ('goal_id','status','token_budget','tokens_used','time_used_seconds','updated_at_ms')} if goal else None)
+                    _goal=goal)
                 found.append(info)
                 binding = self.bindings.get(info['id'])
                 if binding and binding.get('terminal') == info['terminal'] and binding.get('incarnation') == info['incarnation']:
                     current_identity = identity(protected_json(pathlib.Path(binding['home']) / 'auth.json'))
                     actual = read_transcript(binding['path'])
                     timestamp = info.get('agent_updated_at') or 0
-                    source_alias = False
-                    if binding.get('source_path') == info['path']:
-                        try: source_alias = os.path.samefile(info['path'],binding['path'])
-                        except OSError: pass
+                    try:source_alias=os.path.samefile(info['path'],binding['path'])
+                    except OSError:source_alias=False
                     if current_identity and current_identity['key'] == binding['key'] and actual['id'] == info['id'] and (info['account_key']==binding['key'] or source_alias):
                         # The managed pane may retain its original provider path.
                         # A verified launch plus the exact same physical transcript
@@ -158,11 +189,12 @@ class OrcaAdapter:
                         info.update(home=binding['home'],path=binding['path'],account_key=binding['key'])
                         for key in ('status','error_kind','turn_id','event_pos','model','effort','model_provider',
                                 'approval_policy','sandbox_policy','permission_profile',
-                                'active_permission_profile','_context_turn_id'):
+                                'active_permission_profile','_context_turn_id','_started_turn_id','_turn_started_at_ms'):
                             if key in actual:info[key]=actual[key]
                         if actual['status']!='failed':info.pop('_screen_quota',None)
                         bound_goal = read_goal(binding['home'], info['id'])
                         info['goal_status'] = bound_goal.get('status') if bound_goal else None
+                        info['_goal'] = bound_goal
                     elif info['account_key'] != binding['key']:
                         if time.time()-binding.get('verified_at',0)<60:
                             info.update(status='unknown',reserved_keys=[info['account_key'],binding['key']])
@@ -177,7 +209,8 @@ class OrcaAdapter:
         for sid,binding in list(self.bindings.items()):
             terminal = next((t for t in terminals if t.get('handle') == binding.get('terminal')
                 and t.get('incarnationId') == binding.get('incarnation')),None)
-            if sid in known or not binding.get('status_verified') or not terminal:continue
+            if (sid in known or not (binding.get('status_verified') or
+                    binding.get('account_verification')=='host-selection-and-launch-home') or not terminal):continue
             try:
                 home=pathlib.Path(binding['home']);path=pathlib.Path(binding['path'])
                 path.relative_to(home/'sessions')
@@ -211,14 +244,15 @@ class OrcaAdapter:
                     worktree=terminal.get('worktreeId'),tab_id=terminal.get('tabId'),leaf_id=terminal.get('leafId'),
                     pty_id=terminal.get('ptyId'),terminal=terminal['handle'],incarnation=binding['incarnation'],
                     connected=bool(terminal.get('connected')),supported=True,agent_state=state,
-                    _goal={k:goal.get(k) for k in ('goal_id','status','token_budget','tokens_used','time_used_seconds','updated_at_ms')} if goal else None)
+                    _goal=goal)
                 screen_quota(info,screen)
                 found.append(info)
             except (OSError,ValueError):continue
         return found
 
     def get(self, session_id):
-        return next((s for s in self.discover() if s['id'] == session_id), None)
+        owners=[s for s in self.discover() if s['id']==session_id]
+        return owners[0] if len(owners)==1 else None
 
     def submit_local(self, terminal, incarnation, text):
         # Settle text before Enter so a redraw cannot swallow the submission.
@@ -232,8 +266,8 @@ class OrcaAdapter:
         if not write_accepted(result):
             raise RuntimeError('Orca did not confirm the local Enter write')
 
-    def wait_for_shell_exit(self, terminal, incarnation, sid):
-        deadline = time.monotonic() + 30
+    def wait_for_shell_exit(self, terminal, incarnation, sid, timeout=30):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(.5)
             screen = self.rpc.call('terminal.read', {'terminal':terminal,
@@ -242,7 +276,7 @@ class OrcaAdapter:
                 process = self.rpc.call('terminal.inspectProcess', {'terminal':terminal,
                     'expectedIncarnationId':incarnation,'scanChildProcesses':True})['process']
             except RpcError as exc:
-                if exc.code not in ('method_not_found','rpc_method_not_found','unsupported_method'):raise
+                if exc.code not in ('method_not_found','rpc_method_not_found','unsupported_method','timeout'):raise
                 process = None
             if shell_exit_confirmed(screen,sid,process,terminal,incarnation):return 'shell'
             # Some managed panes run Codex as the root process. Its exit footer
@@ -252,7 +286,7 @@ class OrcaAdapter:
                     'for':'exit','timeoutMs':1}).get('wait')
                 if exited_pane(wait,terminal):return 'exited'
             except RpcError as exc:
-                if exc.code not in ('method_not_found','rpc_method_not_found','unsupported_method'):raise
+                if exc.code not in ('method_not_found','rpc_method_not_found','unsupported_method','timeout'):raise
         raise RuntimeError('Codex exit was not verified in the original PowerShell pane')
 
     def replace_exited_pane(self, original, fresh, target, destination, command, journal):
@@ -285,19 +319,73 @@ class OrcaAdapter:
         while time.monotonic()<deadline:
             current=read_transcript(destination)
             turn=current.get('turn_id')
-            if turn and turn!=previous_turn and current.get('_context_turn_id')==turn:
+            if turn and turn!=previous_turn and current.get('_context_turn_id')==turn and current.get('_started_turn_id')==turn:
                 if current.get('status')=='failed':
                     raise RuntimeError('The resumed turn failed')
                 if current.get('status') not in ('running','idle'):
                     raise RuntimeError('The resumed turn did not reach a verifiable state')
                 if (current.get('model')!=original.get('model')
-                        or current.get('effort')!=original.get('effort')):
+                        or current.get('effort')!=original.get('effort')
+                        or current.get('model_provider')!=original.get('model_provider')):
                     raise RuntimeError('The resumed turn changed its original model settings')
+                if current.get('id')!=original['id'] or current.get('cwd')!=original['cwd']:
+                    raise RuntimeError('The resumed turn changed its conversation or workspace')
                 if not permission_policy_equal(original,current):
                     raise RuntimeError('The resumed turn changed its original permission policy')
                 return current
             time.sleep(.5)
         raise RuntimeError('The resumed turn has no fresh permission context')
+
+    def select_host_account(self, account_id):
+        self.rpc.call('accounts.selectCodexForTarget', {
+            'accountId':account_id,'target':{'runtime':'host','wslDistro':None}})
+        for attempt in range(3):
+            if attempt:time.sleep(.5)
+            if self.host_account_matches(account_id):return
+        raise RuntimeError('Orca did not confirm the destination account for Windows')
+
+    def host_account_matches(self, account_id):
+        selected=self.rpc.call('accounts.list',{'refreshUsage':False},timeout=4)['codex']
+        by_runtime=selected.get('activeAccountIdsByRuntime')
+        active=by_runtime.get('host') if isinstance(by_runtime,dict) else selected.get('activeAccountId')
+        return active==account_id
+
+    def pause_goal(self, original, journal, intent=None):
+        sid=original['id']
+        current=read_goal(original['home'],sid)
+        if not current or not goal_owner_preserved(original.get('_goal'),current):
+            raise OrcaHandoffSuperseded('The Goal changed before the handoff')
+        if intent:
+            expected=intent.get('expected')
+            if (not isinstance(expected,dict) or expected.get('goal_id')!=current.get('goal_id')
+                    or expected.get('status')!='paused'
+                    or not goal_progress_preserved(original.get('_goal'),expected)):
+                raise RuntimeError('The saved Goal pause intent is invalid')
+            if owned_goal_pause(expected,current):return expected
+            if (current.get('status')!=original.get('goal_status')
+                    or current.get('updated_at_ms')!=intent.get('before_updated_at_ms')
+                    or not goal_progress_preserved(expected,current)):
+                raise OrcaHandoffSuperseded('The Goal was paused or changed manually')
+        else:
+            if current.get('status')!=original.get('goal_status'):
+                raise OrcaHandoffSuperseded('The Goal was paused or changed before the handoff')
+            stamp=max(int(time.time()*1000),current['updated_at_ms']+1)
+            expected=dict(current,status='paused',updated_at_ms=stamp)
+            intent={'session':sid,'goal_id':current['goal_id'],'before_updated_at_ms':current['updated_at_ms'],
+                'expected':expected}
+        journal('orca-goal-pause-intent',intent)
+        with database_connection(codex_state_home(original['home'])/'goals_1.sqlite') as conn:
+            changed=conn.execute(
+                "UPDATE thread_goals SET status='paused', updated_at_ms=? WHERE thread_id=? "
+                "AND goal_id=? AND status=? AND updated_at_ms=? AND token_budget IS ? "
+                "AND tokens_used=? AND time_used_seconds=?",
+                (stamp,sid,current['goal_id'],current['status'],current['updated_at_ms'],current['token_budget'],
+                 current['tokens_used'],current['time_used_seconds'])).rowcount
+            if changed!=1:raise RuntimeError('The Goal changed while recovery was preparing')
+        if not owned_goal_pause(expected,read_goal(original['home'],sid)):
+            raise RuntimeError('The relay-owned Goal pause could not be verified')
+        journal('orca-goal-paused',{'session':sid,'receipt':expected})
+        return expected
 
     def rotate(self, session_ids, target, journal, *, repair_depleted_idle=False):
         sessions = [self.get(sid) for sid in session_ids]
@@ -321,7 +409,7 @@ class OrcaAdapter:
                 record=self.accounts.find(s.get('account_key'))
                 if not record:raise RuntimeError('The stopped chat account cannot be verified')
                 quota=self.accounts.probe(record,force=True,home=s['home'])
-                if not quota.get('valid') or not any(isinstance(quota.get(k),(int,float)) and quota[k]<=2 for k in ('five_remaining','weekly_remaining')):
+                if not quota.get('valid') or not any(isinstance(quota.get(k),(int,float)) and quota[k]<=0 for k in ('five_remaining','weekly_remaining')):
                     raise RuntimeError('Explicit recovery requires a freshly verified depleted account')
                 repair_ids.add(s['id'])
         if any(s['id'] not in repair_ids and s['status'] != 'running' and s.get('error_kind') not in ('quota', 'login') and s.get('goal_status')!='usage_limited' for s in sessions):
@@ -330,20 +418,23 @@ class OrcaAdapter:
         target_home = pathlib.Path(target['orca_home'])
         check = identity(protected_json(target_home / 'auth.json'))
         if not check or check['key'] != target['key']: raise RuntimeError('The Orca destination login changed')
-        for original in sessions:
+        for index, original in enumerate(sessions):
             fresh=self.get(original['id'])
-            if (not fresh or fresh.get('turn_id')!=original.get('turn_id')
-                    or fresh.get('model')!=original.get('model')
+            if (not fresh or fresh.get('model')!=original.get('model')
                     or fresh.get('effort')!=original.get('effort')
                     or not permission_policy_equal(original,fresh)):
                 raise RuntimeError('The original session settings changed before recovery')
-        for session in sessions: inherit_project_trust(session['home'], target_home, session['cwd'])
+            if fresh.get('status')=='interrupted':
+                raise OrcaHandoffSuperseded('The Orca chat was stopped manually')
+            if fresh.get('turn_id')!=original.get('turn_id'):
+                # Codex may start a fresh Goal turn between discovery and the
+                # first recovery check. Rebase on that same pane and let it run.
+                if (fresh.get('goal_status')!=original.get('goal_status')
+                        or not goal_owner_preserved(original.get('_goal'),fresh.get('_goal'))):
+                    raise OrcaHandoffSuperseded('The Goal changed before recovery')
+                sessions[index]=fresh
+        for original in sessions: inherit_project_trust(original['home'], target_home, original['cwd'])
         journal('orca-recovery-context', {'context':{s['id']:dict(s) for s in sessions}})
-        if target.get('orca_id'):
-            journal('select-account', {'target': target['key']})
-            self.rpc.call('accounts.selectCodexForTarget', {'accountId': target['orca_id'], 'target': {'runtime': 'host', 'wslDistro': None}})
-            selected = self.rpc.call('accounts.list', {'refreshUsage': False})['codex']
-            if selected.get('activeAccountId') != target['orca_id']: raise RuntimeError('Orca did not select the destination account')
         recovered = []
         for original in sessions:
             sid = original['id']
@@ -353,184 +444,363 @@ class OrcaAdapter:
             if (fresh.get('model')!=original.get('model') or fresh.get('effort')!=original.get('effort')
                     or not permission_policy_equal(original,fresh)):
                 raise RuntimeError('The original session permission policy changed before recovery')
-            if fresh.get('goal_status') != original.get('goal_status'):
-                raise RuntimeError('The Goal changed before recovery')
-            if fresh.get('turn_id') != original.get('turn_id') or (fresh['id'] not in repair_ids and fresh['status'] != 'running' and fresh.get('error_kind') not in ('quota','login') and fresh.get('goal_status')!='usage_limited'):
-                raise RuntimeError('The selected turn stopped or changed before recovery')
-            pause_receipt = None
-            stop_receipt = None
-            if fresh['status'] == 'running':
-                journal('interrupt', {'session': sid, 'terminal': fresh['terminal']})
-                self.rpc.call('terminal.send', {'terminal': fresh['terminal'], 'expectedIncarnationId': fresh['incarnation'], 'interrupt': True,
-                    'client': {'id': 'session-relay', 'type': 'desktop'}})
-                deadline = time.monotonic() + 30
-                while time.monotonic() < deadline:
-                    time.sleep(.5)
-                    state = self.rpc.call('terminal.agentStatus', {'terminal': fresh['terminal']}).get('agentStatus') or {}
-                    native = state.get('status') or state
-                    native_state = native if isinstance(native, str) else native.get('state')
-                    stopped_info=read_transcript(fresh['path'])
-                    if stopped_info.get('turn_id')!=original.get('turn_id'):
-                        raise RuntimeError('A newer turn started while recovery was stopping the original')
-                    stopped=stopped_info['status']!='running'
-                    if stopped and native_state not in ('working', 'running'):break
-                    if stopped:
-                        screen=self.rpc.call('terminal.read',{'terminal':fresh['terminal'],
-                            'expectedIncarnationId':fresh['incarnation'],'screen':True,'limit':2500})['terminal']
-                        if idle_tui(screen):break
-                else: raise RuntimeError('The running turn did not stop cleanly')
-                stopped_info = read_transcript(fresh['path'])
-                if (stopped_info.get('turn_id')!=original.get('turn_id')
-                        or stopped_info.get('status') not in ('interrupted','idle','failed')):
-                    raise RuntimeError('The original stopped turn changed before recovery could continue')
-                stop_receipt = (stopped_info.get('turn_id'), stopped_info.get('event_pos'))
-            if original.get('goal_status') in ('active','usage_limited'):
-                current_goal = read_goal(original['home'], sid)
-                expected = original['_goal']
-                if not current_goal or current_goal['status'] != original['goal_status'] or current_goal['goal_id'] != expected['goal_id'] or current_goal['token_budget'] != expected['token_budget']:
-                    raise RuntimeError('The Goal was paused or changed before Codex exited')
-                stamp = max(int(time.time()*1000), current_goal['updated_at_ms']+1)
-                journal('pause-goal', {'session':sid, 'goal_id':current_goal['goal_id'], 'updated_at_ms':stamp})
-                with database_connection(pathlib.Path(original['home'])/'goals_1.sqlite') as conn:
-                    changed=conn.execute("UPDATE thread_goals SET status='paused', updated_at_ms=? WHERE thread_id=? AND goal_id=? AND status=? AND updated_at_ms=?",(stamp,sid,current_goal['goal_id'],current_goal['status'],current_goal['updated_at_ms'])).rowcount
-                    if changed != 1: raise RuntimeError('The Goal changed while recovery was preparing')
-                pause_receipt=read_goal(original['home'],sid)
-            # Keep the shell and pane alive. Hibernating its PTY lets Orca's renderer
-            # wake the old process automatically, which can race a replacement.
+            if (fresh.get('goal_status')!=original.get('goal_status')
+                    or not goal_progress_preserved(original.get('_goal'),fresh.get('_goal'))):
+                raise OrcaHandoffSuperseded('The Goal changed before recovery')
+            if fresh['status']=='running':
+                journal('orca-awaiting-turn',{'session':sid,'turn':fresh.get('turn_id')})
+                raise OrcaHandoffPending('Waiting for the current Orca turn to finish before switching accounts')
             current=read_transcript(fresh['path'])
-            if current.get('turn_id')!=original.get('turn_id') or stop_receipt and (
-                    current.get('status')=='running' or current.get('event_pos')!=stop_receipt[1]):
-                raise RuntimeError('A newer turn or stop changed the original chat before quitting')
-            journal('quit-codex', {'session': sid, 'terminal': fresh['terminal']})
-            if fresh.get('_exited_pane'):
-                exit_kind='exited'
-            else:
-                screen = self.rpc.call('terminal.read', {'terminal':fresh['terminal'], 'screen':True, 'limit':2000})['terminal']
-                reminder = '\n'.join(screen.get('tail', []))
-                if 'Approaching rate limits' in reminder and 'Keep current model' in reminder and 'esc back' in reminder:
-                    self.rpc.call('terminal.send', {'terminal':fresh['terminal'], 'expectedIncarnationId':fresh['incarnation'],
-                        'text':'\x1b', 'requireWriteSettlement':True, 'client':{'id':'session-relay','type':'desktop'}})
-                    time.sleep(.5)
-                    screen = self.rpc.call('terminal.read', {'terminal':fresh['terminal'], 'screen':True, 'limit':2000})['terminal']
-                    if 'esc back' in '\n'.join(screen.get('tail', [])):
-                        raise RuntimeError('Could not dismiss the quota reminder without changing the model')
-                self.submit_local(fresh['terminal'], fresh['incarnation'], '/quit')
-                exit_kind=self.wait_for_shell_exit(fresh['terminal'],fresh['incarnation'],sid)
-            journal('orca-exit-confirmed', {'session':sid,'terminal':fresh['terminal'],
-                'incarnation':fresh['incarnation'],'turn':original.get('turn_id'),
-                'stop_receipt':stop_receipt,'pause_receipt':pause_receipt,'exit_kind':exit_kind})
-            # Update after stop: the last tool and Goal counters must have settled.
-            source_path = pathlib.Path(original['path'])
-            stopped_info = read_transcript(source_path)
-            if stopped_info['status'] == 'interrupted' and stop_receipt != (stopped_info.get('turn_id'),stopped_info.get('event_pos')):
-                raise RuntimeError('The chat was stopped manually during recovery')
-            relative = source_path.relative_to(pathlib.Path(original['home']) / 'sessions')
-            destination = target_home / 'sessions' / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            journal('preserve-session', {'session': sid, 'target': target['key']})
-            if destination.exists():
-                if read_transcript(destination)['id'] != sid: raise RuntimeError('Conflicting destination transcript')
-                if not os.path.samefile(source_path, destination):
-                    if destination.read_bytes() != source_path.read_bytes(): raise RuntimeError('The destination has a different version of this chat')
-            else:
-                try: os.link(source_path, destination)
-                except OSError: shutil.copy2(source_path, destination)
-            transfer_goal(original['home'], target_home, sid)
-            goal = read_goal(target_home, sid)
-            if original.get('goal_status') in ('active','usage_limited'):
-                if not goal or goal != pause_receipt:
-                    raise RuntimeError('The Goal changed during the account handoff')
-                # /quit can pause an active Goal. This was our own confirmed quit;
-                # restore only its status, preserving every accounting field.
-                if goal['status'] == 'paused':
-                    with database_connection(target_home / 'goals_1.sqlite') as conn:
-                        conn.execute("UPDATE thread_goals SET status='active' WHERE thread_id=? AND goal_id=? AND status='paused'", (sid, goal['goal_id']))
-                    goal = read_goal(target_home, sid)
-            args = resume_arguments(original)
-            # Using a shell command and an explicit home avoids an implicit default-account launch.
-            command = '$env:CODEX_HOME=' + powershell_quote(target_home) + '; $env:ORCA_CODEX_HOME=' + powershell_quote(target_home) + '; & ' + powershell_quote(codex_binary()) + ' ' + ' '.join(powershell_quote(a) for a in args)
-            if exit_kind=='exited':
-                fresh=self.replace_exited_pane(original,fresh,target,destination,command,journal)
-            handle = fresh['terminal']
-            if exit_kind=='shell':
-                journal('resume-process', {'session': sid, 'terminal': handle, 'target': target['key']})
-                self.submit_local(handle, fresh['incarnation'], command)
-            deadline = time.monotonic() + 35
-            earliest_ready = time.monotonic() + 2
-            replacement = None
-            while time.monotonic() < deadline:
-                time.sleep(.7)
-                running = self.rpc.call('terminal.isRunningAgent', {'terminal': handle}).get('isRunningAgent')
-                screen = self.rpc.call('terminal.read', {'terminal': handle, 'screen': True, 'limit': 6000})['terminal']
-                text = '\n'.join(screen.get('tail', []))
-                if 'conversation is open in another app' in text.lower(): raise RuntimeError('The original chat is already running in another process')
-                if time.monotonic() >= earliest_ready and running and ('Ask Codex' in text or 'Working' in text): break
-            else: raise RuntimeError('Codex did not become ready in the same pane')
-            # /status is local UI information; it does not start a model turn.
-            if read_transcript(destination)['status'] != 'running':
-                journal('verify-account', {'session': sid, 'target': target['key']})
-                self.submit_local(handle, fresh['incarnation'], '/status')
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline:
-                    time.sleep(.5)
-                    text = '\n'.join(self.rpc.call('terminal.read', {'terminal': handle, 'screen': True, 'limit': 8000})['terminal'].get('tail', []))
-                    shown_home = str(target_home).replace(str(pathlib.Path.home()), '~', 1)
-                    compact = re.sub(r'\s+', '', text).lower().replace('/', '\\')
-                    home_proof = re.sub(r'\s+', '', shown_home).lower().replace('/', '\\') + '\\agents.md'
-                    actual = identity(protected_json(target_home / 'auth.json'))
-                    if sid in text and actual and actual['key'] == target['key'] and (target['label'].lower() in text.lower() or home_proof in compact): break
-                else: raise RuntimeError('Could not verify the resumed conversation and account in Codex status')
-            else:
-                verified = self.get(sid)
-                if not verified or verified['terminal'] != handle or verified['account_key'] != target['key']:
-                    raise RuntimeError('Could not verify the account of the automatically resumed Goal')
-            observed = self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
-            self.bindings[sid] = {'terminal': handle, 'incarnation': fresh['incarnation'], 'verified_at':time.time(), 'observed_at':observed.get('updatedAt') or 0,
-                'key': target['key'], 'home': str(target_home), 'path': str(destination),'source_path':original['path'],
-                'status_verified':True}
-            atomic_json(LOCALDATA / 'orca-bindings.json', self.bindings)
-            replacement = read_transcript(destination)
-            if replacement['status'] == 'interrupted' and stop_receipt != (replacement.get('turn_id'),replacement.get('event_pos')):
-                raise RuntimeError('The resumed chat was stopped manually')
-            current_goal = read_goal(target_home, sid)
-            if not goal and current_goal:
-                raise RuntimeError('A new Goal was added during recovery')
-            if goal and (not current_goal or current_goal['goal_id'] != goal['goal_id'] or current_goal['status'] not in ('active','usage_limited')):
-                raise RuntimeError('The Goal changed before continuation')
-            original_turn=original.get('turn_id')
-            # A fresh turn may have started automatically. Its own turn_context,
-            # not the copied source context, must confirm the launch policy.
-            if (replacement['status']=='running'
-                    or (replacement.get('turn_id') and replacement.get('turn_id')!=original_turn)):
-                replacement=self.wait_for_resumed_context(original,destination,original_turn)
-            else:
-                observed = self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
-                observed_status = observed.get('status') or observed
-                observed_state = observed_status if isinstance(observed_status,str) else observed_status.get('state')
-                if observed_state in ('waiting','permission','asking','approval','needs-input'):
-                    raise RuntimeError('The resumed chat is waiting for user input or approval')
-                latest = read_transcript(destination)
-                if (latest.get('turn_id') and latest.get('turn_id')!=original_turn) or latest.get('status')=='running':
-                    replacement=self.wait_for_resumed_context(original,destination,original_turn)
-                elif latest.get('event_pos') != replacement.get('event_pos'):
-                    raise RuntimeError('The resumed turn changed before continuation')
-                else:
-                    # The launch arguments explicitly reconstruct the verified
-                    # legacy policy; the old copied context is not proof of a
-                    # new turn's permissions.
-                    receipt={'session':sid,'terminal':handle,'incarnation':fresh['incarnation'],
-                        'turn':replacement.get('turn_id'),'goal':bool(goal)}
-                    journal('send-continuation', receipt)
-                    result = self.rpc.call('terminal.send', {'terminal': handle, 'expectedIncarnationId': fresh['incarnation'],
-                        'text': '/goal resume' if goal else 'continue', 'enter': True, 'agentPrompt': True,
-                        'requireWriteSettlement': True, 'waitSubmitMs': 5000,
-                        'client': {'id': 'session-relay', 'type': 'desktop'}},
-                        envelope={'orchestrationRequestId': str(uuid.uuid4())})
-                    if not write_accepted(result): raise RuntimeError('Orca did not confirm the continuation')
-                    journal('continuation-accepted',receipt)
-                    replacement=self.wait_for_resumed_context(original,destination,original_turn)
-            journal('session-recovered', {'session': sid, 'target': target['key']})
+            if current.get('turn_id')!=original.get('turn_id') or current['status']=='interrupted':
+                raise OrcaHandoffSuperseded('The Orca chat was stopped manually')
+            if (current['status']=='failed' and not recovery_error(current.get('error_kind'))
+                    or current['status'] not in ('idle','failed')):
+                raise OrcaHandoffSuperseded('The Orca chat stopped or changed before handoff')
+            stop={'session':sid,'terminal':fresh['terminal'],'incarnation':fresh['incarnation'],
+                'turn':current.get('turn_id'),'event_pos':current.get('event_pos'),
+                'status':current['status'],'error_kind':current.get('error_kind'),'pause_receipt':None}
+            journal('orca-stop-confirmed',stop)
+            if original.get('goal_status')=='active':
+                stop['pause_receipt']=self.pause_goal(original,journal)
+                journal('orca-stop-confirmed',stop)
+            if target.get('orca_id'):
+                journal('select-account',{'target':target['key']})
+                self.select_host_account(target['orca_id'])
+            exited=self.quit_source(original,fresh,stop,journal)
+            self.launch_destination(original,fresh,target,exited,journal)
             recovered.append(sid)
         return recovered
 
+    def source_stop(self, original, pause_receipt=None):
+        current=read_transcript(original['path'])
+        goal=read_goal(original['home'],original['id'])
+        if current['status']=='interrupted' or pause_receipt and not owned_goal_pause(pause_receipt,goal):
+            raise OrcaHandoffSuperseded('The Orca chat or Goal was paused manually')
+        if not pause_receipt and not goal_owner_preserved(original.get('_goal'),goal):
+            raise OrcaHandoffSuperseded('The Goal changed during handoff')
+        if current['status']=='running':return None
+        if current['status'] not in ('idle','failed'):
+            raise OrcaHandoffSuperseded('The original turn stopped for a reason that needs review')
+        if current['status']=='failed' and not recovery_error(current.get('error_kind')):
+            raise OrcaHandoffSuperseded('The original turn failed for a reason other than quota or login')
+        return {'session':original['id'],'terminal':original['terminal'],
+            'incarnation':original['incarnation'],'turn':current.get('turn_id'),
+            'event_pos':current.get('event_pos'),'status':current['status'],
+            'error_kind':current.get('error_kind'),'pause_receipt':pause_receipt}
+
+    def verify_source_stop(self, original, stop):
+        current=read_transcript(original['path'])
+        if (current.get('turn_id'),current.get('event_pos'),current['status'])!=(
+                stop['turn'],stop['event_pos'],stop['status']):
+            raise RuntimeError('The original turn changed during handoff')
+        goal=read_goal(original['home'],original['id'])
+        if stop.get('pause_receipt'):
+            if not owned_goal_pause(stop['pause_receipt'],goal):
+                raise RuntimeError('The original Goal pause changed during handoff')
+        elif not goal_owner_preserved(original.get('_goal'),goal):
+            raise RuntimeError('A Goal was added during handoff')
+        return goal
+
+    def quit_source(self, original, fresh, stop, journal):
+        self.verify_source_stop(original,stop)
+        sid=original['id']
+        journal('quit-codex', {'session': sid, 'terminal': fresh['terminal']})
+        if fresh.get('_exited_pane'):
+            exit_kind='exited'
+        else:
+            screen = self.rpc.call('terminal.read', {'terminal':fresh['terminal'], 'screen':True, 'limit':2000})['terminal']
+            if quota_reminder(screen):
+                self.rpc.call('terminal.send', {'terminal':fresh['terminal'], 'expectedIncarnationId':fresh['incarnation'],
+                    'text':'\x1b', 'requireWriteSettlement':True, 'client':{'id':'session-relay','type':'desktop'}})
+                time.sleep(.5)
+                screen = self.rpc.call('terminal.read', {'terminal':fresh['terminal'], 'screen':True, 'limit':2000})['terminal']
+                if 'esc back' in '\n'.join(screen.get('tail', [])):
+                    raise RuntimeError('Could not dismiss the quota reminder without changing the model')
+            self.verify_source_stop(original,stop)
+            self.submit_local(fresh['terminal'], fresh['incarnation'], '/quit')
+            exit_kind=self.wait_for_shell_exit(fresh['terminal'],fresh['incarnation'],sid)
+        exited=dict(stop,exit_kind=exit_kind)
+        journal('orca-exit-confirmed',exited)
+        return exited
+
+    def launch_destination(self, original, fresh, target, stop, journal):
+        sid=original['id']
+        target_home=pathlib.Path(target['orca_home'])
+        pause_receipt=stop.get('pause_receipt')
+        exit_kind=stop['exit_kind']
+        settled_goal=self.verify_source_stop(original,stop)
+        source_path=pathlib.Path(original['path'])
+        relative = source_path.relative_to(pathlib.Path(original['home']) / 'sessions')
+        destination = target_home / 'sessions' / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        journal('preserve-session', {'session':sid,'target':target['key'],'settled_goal':settled_goal})
+        if destination.exists():
+            if read_transcript(destination)['id'] != sid: raise RuntimeError('Conflicting destination transcript')
+            if not os.path.samefile(source_path, destination):
+                if destination.read_bytes() != source_path.read_bytes(): raise RuntimeError('The destination has a different version of this chat')
+        else:
+            try: os.link(source_path, destination)
+            except OSError: shutil.copy2(source_path, destination)
+        if settled_goal and read_goal(target_home,sid)!=settled_goal:
+            transfer_goal(original['home'],target_home,sid,expected=settled_goal)
+        goal=read_goal(target_home,sid)
+        if goal!=settled_goal or pause_receipt and not owned_goal_pause(pause_receipt,goal):
+            raise RuntimeError('The Goal changed during the account handoff')
+        args = resume_arguments(original)
+        # Using a shell command and an explicit home avoids an implicit default-account launch.
+        command=('Set-Location -LiteralPath '+powershell_quote(original['cwd'])+' -ErrorAction Stop; '
+            '$env:CODEX_HOME='+powershell_quote(target_home)+'; '
+            '$env:ORCA_CODEX_HOME='+powershell_quote(target_home)+'; '
+            '& '+powershell_quote(codex_binary())+' '+' '.join(powershell_quote(a) for a in args))
+        if exit_kind=='exited':
+            fresh=self.replace_exited_pane(original,fresh,target,destination,command,journal)
+        handle = fresh['terminal']
+        if exit_kind=='shell':
+            journal('resume-process', {'session': sid, 'terminal': handle, 'target': target['key']})
+            self.submit_local(handle, fresh['incarnation'], command)
+
+        self.verify_destination(original,fresh,target,destination,journal)
+        journal('orca-destination-verified',{'session':sid,'goal':goal})
+        self.continue_destination(original,fresh,target,destination,stop,goal,journal)
+
+    def verify_destination(self, original, fresh, target, destination, journal):
+        sid=original['id']
+        target_home=pathlib.Path(target['orca_home'])
+        handle=fresh['terminal']
+        deadline = time.monotonic() + 35
+        earliest_ready = time.monotonic() + 2
+        replacement = None
+        while time.monotonic() < deadline:
+            time.sleep(.7)
+            running = self.rpc.call('terminal.isRunningAgent', {'terminal': handle}).get('isRunningAgent')
+            screen = self.rpc.call('terminal.read', {'terminal': handle, 'screen': True, 'limit': 6000})['terminal']
+            text = '\n'.join(screen.get('tail', []))
+            if 'conversation is open in another app' in text.lower(): raise RuntimeError('The original chat is already running in another process')
+            if time.monotonic() >= earliest_ready and running and ('Ask Codex' in text or 'Working' in text): break
+        else: raise RuntimeError('Codex did not become ready in the same pane')
+        verified=self.get(sid)
+        account_verification='provider-session'
+        if (not verified or verified['terminal']!=handle or verified['incarnation']!=fresh['incarnation']
+                or verified['account_key']!=target['key'] or verified.get('cwd')!=original['cwd']):
+            observed=self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
+            observed_status=observed.get('status') or observed
+            observed_state=observed_status if isinstance(observed_status,str) else observed_status.get('state')
+            if observed_state in ('working','running'):
+                host_confirmed=bool(target.get('orca_id') and self.host_account_matches(target['orca_id']))
+                actual=identity(protected_json(target_home/'auth.json'))
+                same_login=bool(actual and actual['key']==target['key']==original.get('account_key'))
+                if not host_confirmed and not same_login:
+                    raise RuntimeError('The running destination account could not be confirmed without interrupting its turn')
+                account_verification='host-selection-and-launch-home'
+            else:
+                # Shared Orca history can report the old home. Verify the exact
+                # pane with a local command only when it is not running a turn.
+                request_id=getattr(self,'_status_request_id',None) or str(uuid.uuid4())
+                if not getattr(self,'_status_already_sent',False):
+                    journal('verify-account-intent', {'session': sid, 'target': target['key'],
+                        'request_id':request_id})
+                    result=self.rpc.call('terminal.send',{'terminal':handle,'expectedIncarnationId':fresh['incarnation'],
+                        'text':'/status','enter':True,'requireWriteSettlement':True,
+                        'client':{'id':'session-relay','type':'desktop'}},
+                        envelope={'orchestrationRequestId':request_id})
+                    if not write_accepted(result):raise RuntimeError('Orca did not deliver the local status command')
+                    journal('verify-account-sent', {'session': sid, 'target': target['key'],
+                        'request_id':request_id})
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    time.sleep(.5)
+                    screen=self.rpc.call('terminal.read',{'terminal':handle,'expectedIncarnationId':fresh['incarnation'],
+                        'screen':True,'limit':8000})['terminal']
+                    if screen.get('source')!='screen':continue
+                    text='\n'.join(screen.get('tail',[]))
+                    normalized=re.sub(r'\s+','',text).casefold().replace('/','\\')
+                    home=str(target_home).replace(str(pathlib.Path.home()),'~',1)
+                    home_proof='agents.md:'+re.sub(r'\s+','',home).casefold().replace('/','\\')+'\\agents.md'
+                    label=re.sub(r'\s+','',target['label']).casefold()
+                    if ('session:'+sid.casefold() in normalized
+                            and (home_proof in normalized or 'account:'+label+'(' in normalized)):
+                        break
+                else: raise RuntimeError('Could not verify the resumed conversation and account in Codex status')
+                account_verification='local-status'
+        actual=identity(protected_json(target_home/'auth.json'))
+        if not actual or actual['key']!=target['key']:
+            raise RuntimeError('The resumed account did not match the destination login')
+        observed = self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
+        self.bindings[sid] = {'terminal': handle, 'incarnation': fresh['incarnation'], 'verified_at':time.time(), 'observed_at':observed.get('updatedAt') or 0,
+            'key': target['key'], 'home': str(target_home), 'path': str(destination),'source_path':original['path'],
+            'status_verified':account_verification=='local-status','account_verification':account_verification}
+        atomic_json(LOCALDATA / 'orca-bindings.json', self.bindings)
+
+    def continue_destination(self, original, fresh, target, destination, stop, goal, journal):
+        sid=original['id']
+        target_home=pathlib.Path(target['orca_home'])
+        handle=fresh['terminal']
+        replacement = read_transcript(destination)
+        if replacement['status']=='interrupted' and (
+                replacement.get('turn_id'),replacement.get('event_pos'))!=(stop['turn'],stop['event_pos']):
+            raise RuntimeError('The resumed chat was stopped manually')
+        current_goal = read_goal(target_home, sid)
+        if not goal_owner_preserved(goal,current_goal):
+            raise RuntimeError('The Goal changed before continuation')
+        original_turn=original.get('turn_id')
+        # A fresh turn may have started automatically. Its own turn_context,
+        # not the copied source context, must confirm the launch policy.
+        if (replacement['status']=='running'
+                or (replacement.get('turn_id') and replacement.get('turn_id')!=original_turn)):
+            replacement=self.wait_for_resumed_context(original,destination,original_turn)
+        else:
+            observed = self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
+            observed_status = observed.get('status') or observed
+            observed_state = observed_status if isinstance(observed_status,str) else observed_status.get('state')
+            if observed_state in ('waiting','permission','asking','approval','needs-input'):
+                raise RuntimeError('The resumed chat is waiting for user input or approval')
+            latest = read_transcript(destination)
+            if (latest.get('turn_id') and latest.get('turn_id')!=original_turn) or latest.get('status')=='running':
+                replacement=self.wait_for_resumed_context(original,destination,original_turn)
+            elif latest.get('event_pos') != replacement.get('event_pos'):
+                raise RuntimeError('The resumed turn changed before continuation')
+            else:
+                if goal and (goal.get('status')=='paused'
+                        and not owned_goal_pause(goal,read_goal(target_home,sid))
+                        or goal.get('status') not in ('paused','usage_limited')
+                        and not goal_owner_preserved(goal,read_goal(target_home,sid))):
+                    raise RuntimeError('The destination Goal pause is no longer owned by the relay')
+                # The launch arguments explicitly reconstruct the verified
+                # legacy policy; the old copied context is not proof of a
+                # new turn's permissions.
+                receipt={'session':sid,'terminal':handle,'incarnation':fresh['incarnation'],
+                    'turn':replacement.get('turn_id'),'goal':bool(goal),'request_id':str(uuid.uuid4())}
+                supplied=getattr(self,'_continuation_receipt',None)
+                if supplied and supplied.get('session')==sid and supplied.get('turn')==receipt['turn']:
+                    receipt=supplied
+                journal('send-continuation', receipt)
+                result = self.rpc.call('terminal.send', {'terminal': handle, 'expectedIncarnationId': fresh['incarnation'],
+                    'text': '/goal resume' if goal else 'continue', 'enter': True, 'agentPrompt': True,
+                    'requireWriteSettlement': True, 'waitSubmitMs': 5000,
+                    'client': {'id': 'session-relay', 'type': 'desktop'}},
+                    envelope={'orchestrationRequestId': receipt['request_id']})
+                if not write_accepted(result): raise RuntimeError('Orca did not confirm the continuation')
+                journal('continuation-accepted',receipt)
+                replacement=self.wait_for_resumed_context(original,destination,original_turn)
+        current_goal=read_goal(target_home,sid)
+        actual=identity(protected_json(target_home/'auth.json'))
+        if not actual or actual['key']!=target['key']:
+            raise RuntimeError('The destination account changed during continuation')
+        if not goal_progress_preserved(goal,current_goal) or goal and current_goal['status']!='active':
+            raise RuntimeError('The original Goal is no longer active after continuation')
+        journal('session-recovered', {'session':sid,'target':target['key'],'turn':replacement['turn_id']})
+
+    def reconcile_handoff(self, operation, target, journal):
+        phase=operation['phase']
+        sid=operation['metadata'].get('session')
+        original=operation.get('orca_recovery_context',{}).get(sid)
+        stop=operation.get('orca_stop_receipts',{}).get(sid)
+        if not original:return False
+        if phase=='select-account':
+            if not stop:return False
+            if target.get('orca_id'):self.select_host_account(target['orca_id'])
+            phase='orca-stop-confirmed'
+        if phase=='orca-awaiting-turn':
+            source=self.get(sid)
+            if not source:return False
+            goal=source.get('_goal')
+            if (source.get('status')=='interrupted' or source.get('goal_status')=='paused'
+                    or source.get('waiting') or source.get('is_child')
+                    or any(source.get(k)!=original.get(k) for k in
+                        ('terminal','incarnation','pty_id','home','account_key','cwd','model','effort','model_provider'))
+                    or not permission_policy_equal(original,source)
+                    or not goal_owner_preserved(original.get('_goal'),goal)):
+                raise OrcaHandoffSuperseded('The Orca chat or Goal was paused or changed during handoff')
+            stop=self.source_stop(original)
+            if stop is None:return False
+            original=dict(original,status=source.get('status'),turn_id=source.get('turn_id'),
+                event_pos=source.get('event_pos'),error_kind=source.get('error_kind'),
+                goal_status=source.get('goal_status'),_goal=goal)
+            operation.setdefault('orca_recovery_context',{})[sid]=original
+            journal('orca-stop-confirmed',stop)
+            phase='orca-stop-confirmed'
+        if not stop:return False
+        if phase in ('orca-goal-pause-intent','orca-goal-paused'):
+            if phase=='orca-goal-pause-intent':
+                receipt=self.pause_goal(original,journal,intent=operation.get('metadata'))
+            else:
+                receipt=(operation.get('metadata') or {}).get('receipt')
+                if not owned_goal_pause(receipt,read_goal(original['home'],sid)):
+                    raise OrcaHandoffSuperseded('The Goal pause was changed manually')
+            stop=dict(stop,pause_receipt=receipt)
+            operation.setdefault('orca_stop_receipts',{})[sid]=stop
+            journal('orca-stop-confirmed',stop)
+            phase='orca-stop-confirmed'
+        if phase=='orca-stop-confirmed':
+            if original.get('goal_status')=='active' and not stop.get('pause_receipt'):
+                intent=operation.get('metadata') if operation.get('phase')=='orca-goal-pause-intent' else None
+                receipt=self.pause_goal(original,journal,intent=intent)
+                stop=dict(stop,pause_receipt=receipt)
+                operation.setdefault('orca_stop_receipts',{})[sid]=stop
+                journal('orca-stop-confirmed',stop)
+            fresh=self.get(sid)
+            if (not fresh or fresh.get('waiting') or not fresh.get('connected')
+                    or any(fresh.get(k)!=original.get(k) for k in ('terminal','incarnation','pty_id',
+                        'home','account_key','cwd','turn_id','model','effort','model_provider'))
+                    or not permission_policy_equal(original,fresh)):
+                return False
+            screen=self.rpc.call('terminal.read',{'terminal':fresh['terminal'],
+                'expectedIncarnationId':fresh['incarnation'],'screen':True,'limit':2500})['terminal']
+            if not idle_tui(screen) and not quota_reminder(screen):return False
+            exited=self.quit_source(original,fresh,stop,journal)
+        elif phase=='quit-codex':
+            # A lost reply cannot authorize another /quit.
+            kind=self.wait_for_shell_exit(stop['terminal'],stop['incarnation'],sid,timeout=2)
+            exited=dict(stop,exit_kind=kind)
+            journal('orca-exit-confirmed',exited)
+        elif phase in ('orca-exit-confirmed','preserve-session'):
+            exited=operation.get('orca_exit_receipts',{}).get(sid)
+            if not exited:return False
+        elif phase in ('resume-process','resume-process-created','verify-account','verify-account-intent',
+                'verify-account-sent','orca-destination-verified','send-continuation','continuation-accepted'):
+            pane=operation.get('orca_target_panes',{}).get(sid)
+            if not pane:return False
+            destination=pathlib.Path(target['orca_home'])/'sessions'/pathlib.Path(original['path']).relative_to(
+                pathlib.Path(original['home'])/'sessions')
+            goal=operation.get('orca_destination_goals',{}).get(sid,stop.get('pause_receipt'))
+            if phase not in ('orca-destination-verified','send-continuation','continuation-accepted'):
+                self._status_request_id=(operation.get('metadata') or {}).get('request_id')
+                self._status_already_sent=phase=='verify-account-sent'
+                try:self.verify_destination(original,pane,target,destination,journal)
+                finally:
+                    self._status_request_id=None;self._status_already_sent=False
+                journal('orca-destination-verified',{'session':sid,'goal':goal})
+            elif phase=='orca-destination-verified':
+                binding=self.bindings.get(sid,{})
+                if (not (binding.get('status_verified') or
+                            binding.get('account_verification')=='host-selection-and-launch-home')
+                        or binding.get('key')!=target['key']
+                        or binding.get('path')!=str(destination)
+                        or any(binding.get(k)!=pane[k] for k in ('terminal','incarnation'))):
+                    return False
+                row=self.get(sid)
+                if not row or row.get('waiting') or not row.get('connected') or row['account_key']!=target['key']:
+                    return False
+            if phase=='continuation-accepted':
+                current=read_transcript(destination)
+                old_turn=stop.get('turn')
+                turn=current.get('turn_id')
+                if (not turn or turn==old_turn or current.get('_context_turn_id')!=turn
+                        or current.get('_started_turn_id')!=turn):return False
+                replacement=self.wait_for_resumed_context(original,destination,old_turn,timeout=1)
+                current_goal=read_goal(target['orca_home'],sid)
+                if (not goal_progress_preserved(goal,current_goal) or goal and current_goal.get('status')!='active'):
+                    raise RuntimeError('The original Goal is no longer active after continuation')
+                journal('session-recovered',{'session':sid,'target':target['key'],'turn':replacement['turn_id']})
+                return True
+            if phase=='send-continuation':
+                self._continuation_receipt=operation.get('metadata',{})
+            try:
+                self.continue_destination(original,pane,target,destination,stop,goal,journal)
+            finally:
+                self._continuation_receipt=None
+            return True
+        else:return False
+        self.launch_destination(original,original,target,exited,journal)
+        return True
     def close(self): pass

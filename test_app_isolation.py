@@ -63,7 +63,7 @@ class Isolation(unittest.TestCase):
         q=dict(BAD,updated_at=now,reset_at=now-10)
         self.assertFalse(controller.destination_needs_check(q,2))
 
-    def test_weekly_returns_only_working_selected_sessions_to_fresh_five_hour(self):
+    def test_orca_does_not_interrupt_healthy_weekly_work_to_return_to_five_hour(self):
         class Adapter:
             recovery_receipts={}
             def __init__(self,rows):self.rows=rows;self.switches=[]
@@ -85,7 +85,7 @@ class Isolation(unittest.TestCase):
                     c=controller.Controller(m,{'orca':orca,'codex':desktop});c.refresh_started=time.time()
                     try:
                         before=json.dumps(rows,sort_keys=True);c.cycle()
-                        self.assertEqual(orca.switches,[(['working'],'separate')] if recovered else [])
+                        self.assertEqual(orca.switches,[])
                         self.assertEqual(desktop.switches,[]);reset.assert_not_called()
                         self.assertEqual(before,json.dumps(rows,sort_keys=True))
                     finally:c.refresh_pool.shutdown(wait=True)
@@ -118,7 +118,7 @@ class Isolation(unittest.TestCase):
                 c=controller.Controller(m,{'orca':orca,'codex':ClosedDesktop()});c.refresh_started=time.time()
                 try:
                     original=json.dumps(rows,sort_keys=True);c.cycle()
-                    self.assertEqual(orca.switches,[(['goal','quota','login','threshold'],'separate')])
+                    self.assertEqual(orca.switches,[([sid],'separate') for sid in ('goal','quota','login','threshold')])
                     self.assertEqual(json.dumps(rows,sort_keys=True),original)
                     self.assertEqual(c.journal['state'],'complete')
                     self.assertTrue(c.keep_awake)

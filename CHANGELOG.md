@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.24
+
+- Keep Orca chat selection clickable when upgrading from the older Automatic panel.
+- Switch at confirmed exhaustion or a native quota failure. Honor the configured account order and keep checking when both accounts are depleted.
+- Read Goals from Orca's configured SQLite location, record the relay's pause before letting the current turn settle, and continue the same chat and Goal after verifying the destination.
+- Recover from confirmed partial handoffs and verify new turns without replaying an uncertain continuation.
+
 ## 1.0.23
 
 - Add an optional Continue mode for stopped selected Codex chats, including chats without a Goal and blocked work that can continue without human input.

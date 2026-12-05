@@ -7,7 +7,7 @@ from local_rpc import HIDDEN
 from watchdog import ensure_monitor
 
 ROOT = pathlib.Path(__file__).resolve().parent
-PANEL_VERSION = '1.0.23'
+PANEL_VERSION = '1.0.24'
 
 
 def window_geometry(root):
@@ -96,9 +96,11 @@ class Panel:
             tree.configure(yscrollcommand=scroll_y.set,xscrollcommand=scroll_x.set)
             tree.grid(row=0,column=0,sticky='nsew');scroll_y.grid(row=0,column=1,sticky='ns')
             scroll_x.grid(row=1,column=0,sticky='ew');self.trees[app]=tree
-            tree.bind('<Button-1>',lambda event,a=app:self.click_chat(a,event))
+            # Release runs after ttk has resolved the row under the pointer,
+            # including clicks on the Monitor cell and on high-DPI displays.
+            tree.bind('<ButtonRelease-1>',lambda event,a=app:self.click_chat(a,event))
             tree.bind('<space>',lambda event,a=app:self.click_chat(a,event,keyboard=True))
-            hint='Click a chat to turn monitoring on or off.'
+            hint='Click a chat or its Monitor box to select or deselect it.'
             hint+=' Open saved chats in '+('Orca' if app=='orca' else 'Codex')+' to attach them.'
             label=tk.Label(card,text=hint,bg='#1b2637',fg='#8f9eb5',font=('Segoe UI',9),
                 justify='left',anchor='w',height=2,width=1,wraplength=320)
@@ -201,6 +203,7 @@ class Panel:
         sid=tree.focus() if keyboard else tree.identify_row(event.y)
         if not sid:return
         setting=config();part=setting.setdefault(app,{})
+        if app=='orca':part.pop('monitor_all',None)
         selected=list(part.get('sessions',[]))
         if sid in selected:selected.remove(sid)
         else:selected.append(sid)

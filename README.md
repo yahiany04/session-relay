@@ -16,11 +16,11 @@ Fresh installations start with both automation controls disabled. Closing the pa
 
 ## Recovery behavior
 
-- At the default **2%** threshold, or after a verified usage/login failure, check saved accounts and select a usable destination. Prefer the greatest five-hour allowance on a separate account; share the other application's account only when needed and ownership is verified.
+- Orca checks for a usable destination at **0%** five-hour or weekly allowance or after a verified usage/login failure. An ordered `orca_account_priority` list limits automatic switching to those saved accounts. Orca uses the first usable account at the next handoff and lets a healthy turn finish on its current account. Codex Desktop uses its configured threshold, which defaults to **2%**.
 - Preserve the original conversation ID, model, reasoning effort, permissions, and existing Goal identity, budget, and accounting.
 - Continue the existing active Goal, or send one continuation when there is no Goal. Recognize automatic Goal resumption to avoid a duplicate prompt.
 - If all accounts are depleted, keep the selected chats queued, wait for allowance to return, and verify it before recovery. The original account can be reused after its reset, including when it is the only saved account.
-- Remember verified quota failures across relay restarts. Record allowance windows to avoid repeated continuations against stale quota readings. An uncertain submission stays blocked for review.
+- Remember verified quota failures across relay restarts. Record allowance windows to avoid repeated continuations against stale quota readings. Orca verifies its own Goal pause before resuming and checks the destination account, Goal and fresh turn before reporting success. An uncertain submission stays blocked for review.
 - Recheck failed saved sign-ins every minute. A failed login is not usable until a fresh check succeeds. The relay does not perform a new browser sign-in.
 
 By default, manual stops, approval requests, paused/completed Goals, independent Goal budget limits, and unrelated conversations remain stopped. Proxy-provider limits do not trigger an OpenAI account switch. Automatic wait-and-retry for proxy quotas is not implemented.

@@ -121,6 +121,78 @@ class QuotaLoop(unittest.TestCase):
             accounts.quotas['second']=accounts.quota(100,300)
             c.cycle();self.assertEqual(adapter.calls,[('rotate',['chat'],'second')])
 
+    def test_exhausted_trav_waits_with_no_usable_sky_then_switches_same_chat(self):
+        with self.environment('orca') as (c,accounts,adapter,root,cfg):
+            cfg.update(threshold=2,orca_account_priority=['only','sky'])
+            accounts.records.append(dict(accounts.records[0],key='sky',orca_id='native-sky',label='Sky'))
+            accounts.find=lambda key:next((r for r in accounts.records if r['key']==key),None)
+            accounts.quotas['only']=accounts.quota(0,100)
+            accounts.quotas['sky']=dict(accounts.quota(100,100),weekly_remaining=0)
+            chat=adapter.rows[0]
+            chat.update(status='running',error_kind=None,goal_status='active')
+            c.cycle()
+            self.assertEqual(adapter.calls,[])
+            self.assertEqual(chat['id'],'chat')
+            self.assertEqual(chat['status'],'running')
+            self.assertIn('stay queued',json.loads((root/'status.json').read_text())['messages']['orca'])
+            accounts.quotas['sky']['weekly_remaining']=1
+            c.cycle()
+            self.assertEqual(adapter.calls,[('rotate',['chat'],'sky')])
+            self.assertEqual(chat['id'],'chat')
+            self.assertEqual(chat['account_key'],'sky')
+
+    def test_orca_waits_at_zero_then_switches_to_sky_and_leaves_healthy_sky_running(self):
+        with self.environment('orca') as (c,accounts,adapter,root,cfg):
+            cfg.update(threshold=2,orca_account_priority=['only','sky'],included_resets=True)
+            for key in ('sky','unlisted'):
+                accounts.records.append(dict(accounts.records[0],key=key,orca_id=key))
+            accounts.find=lambda key:next((r for r in accounts.records if r['key']==key),None)
+            adapter.rows[0].update(status='running',error_kind=None,goal_status='active')
+            accounts.quotas.update(only=accounts.quota(1,100),sky=accounts.quota(100,100),
+                unlisted=accounts.quota(100,100))
+            c.cycle()
+            self.assertEqual(adapter.calls,[])
+            accounts.quotas.update(only=accounts.quota(0,100),sky=dict(accounts.quota(100,100),weekly_remaining=0))
+            c.cycle()
+            self.assertEqual(adapter.calls,[])
+            self.assertIn('stay queued',json.loads((root/'status.json').read_text())['messages']['orca'])
+            accounts.quotas['sky']=dict(accounts.quota(100,200),weekly_remaining=1)
+            c.cycle()
+            self.assertEqual(adapter.calls,[('rotate',['chat'],'sky')])
+            accounts.quotas['only']=accounts.quota(100,200)
+            c.cycle()
+            self.assertEqual(len(adapter.calls),1)
+            accounts.quotas['sky']['weekly_remaining']=0
+            c.cycle()
+            self.assertEqual(adapter.calls[-1],('rotate',['chat'],'only'))
+
+    def test_native_quota_failure_waits_for_reset_despite_stale_positive_meter(self):
+        with self.environment('orca') as (c,accounts,adapter,root,cfg):
+            accounts.quotas['only']=accounts.quota(1,100)
+            c.cycle()
+            self.assertEqual(adapter.calls,[])
+            restarted=controller.Controller(accounts,c.adapters);restarted.refresh_started=time.time()
+            try:
+                restarted.cycle()
+                self.assertEqual(adapter.calls,[])
+                accounts.quotas['only']=accounts.quota(100,200)
+                restarted.cycle()
+                self.assertEqual(adapter.calls,[('rotate',['chat'],'only')])
+            finally:restarted.refresh_pool.shutdown(wait=True)
+
+    def test_legacy_interrupt_with_paused_goal_is_not_claimed_as_relay_owned(self):
+        goal={'goal_id':'goal-1','objective':'continue the same task','status':'paused',
+            'token_budget':1000,'tokens_used':12,'time_used_seconds':30,'created_at_ms':10}
+        before={'id':'chat','turn_id':'turn-1','status':'running','account_key':'trav','home':'C:/Trav',
+            'terminal':'pane','incarnation':'inc','pty_id':'pty','cwd':'C:/project','model':'gpt-test',
+            'effort':'high','model_provider':'openai','approval_policy':'never',
+            'sandbox_policy':{'type':'danger-full-access'},'_goal':dict(goal,status='active')}
+        paused=dict(before,status='interrupted',goal_status='paused',connected=True,supported=True,
+            _context_turn_id='turn-1',_started_turn_id='turn-1',_goal=goal)
+        operation={'app':'orca','phase':'interrupt','outgoing':'trav','sessions':['chat'],
+            'orca_recovery_context':{'chat':before}}
+        self.assertFalse(controller.orca_interrupt_superseded(operation,[paused]))
+
     def test_verified_screen_failure_survives_reset_and_monitor_restart(self):
         with self.environment('orca') as (c,accounts,adapter,root,_cfg):
             adapter.rows[0]['_screen_quota']=True
@@ -354,6 +426,7 @@ class QuotaLoop(unittest.TestCase):
 
     def test_original_account_is_rechecked_immediately_before_recovery(self):
         with self.environment('orca') as (c,accounts,adapter,root,_cfg):
+            c.cycle()  # Establish exhaustion before simulating the account reset.
             accounts.quotas['only']=accounts.quota(100,200);calls=[]
             def probe(record,force=False,home=None):
                 calls.append(record['key'])

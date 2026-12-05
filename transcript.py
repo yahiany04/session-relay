@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, pathlib
+import datetime, json, pathlib
 
 _SANDBOX_MODES = ('danger-full-access', 'workspace-write', 'read-only')
 _BUILTIN_PROFILES = {
@@ -56,7 +56,11 @@ def read_transcript(path):
             if row.get('type') != 'event_msg': continue
             event = payload.get('type')
             if event in ('task_started','task_complete','turn_aborted','error'): info['event_pos'] = file.tell()
-            if event == 'task_started': info.update(status='running', error_kind=None, turn_id=payload.get('turn_id'))
+            if event == 'task_started':
+                turn=payload.get('turn_id')
+                info.update(status='running',error_kind=None,turn_id=turn,_started_turn_id=turn)
+                try:info['_turn_started_at_ms']=int(datetime.datetime.fromisoformat(row['timestamp']).timestamp()*1000)
+                except (KeyError,TypeError,ValueError):info.pop('_turn_started_at_ms',None)
             elif event == 'task_complete': info.update(status='idle', error_kind=None)
             elif event == 'turn_aborted':
                 # Only explicit machine-readable quota/login reasons override a
@@ -71,7 +75,11 @@ def read_transcript(path):
                 else: info.update(status='interrupted', error_kind='user_interrupt')
             elif event == 'error':
                 message = str(payload.get('message', '')).lower()
-                quota = any(w in message for w in ('usage limit', 'rate limit', 'usage_limit', 'quota', 'limit reached'))
+                code=payload.get('codex_error_info') or payload.get('codexErrorInfo')
+                if isinstance(code,dict):code=next(iter(code),None)
+                kind=''.join(c for c in str(code or '').lower() if c.isalnum())
+                quota = kind in ('usagelimitexceeded','ratelimitexceeded') or any(
+                    w in message for w in ('usage limit', 'rate limit', 'usage_limit', 'quota', 'limit reached'))
                 login = any(w in message for w in ('unauthorized', 'refresh token', 'authentication', '401'))
                 info.update(status='failed', error_kind='quota' if quota else 'login' if login else 'other')
     if not info.get('model') or not info.get('effort') or not info.get('turn_id'):

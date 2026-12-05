@@ -26,6 +26,15 @@ class PanelSelection(unittest.TestCase):
             panel.toggle('orca')
             self.assertEqual(save.call_args.args[1]['orca']['sessions'],['visible','hidden'])
 
+    def test_legacy_automatic_mode_does_not_lock_the_orca_monitor_checkbox(self):
+        panel,tree=self.panel()
+        panel.render_chats=Mock();panel.chat_rows={}
+        tree.identify_row.return_value='visible'
+        cfg={'orca':{'enabled':True,'monitor_all':True,'sessions':['hidden']}}
+        with patch.object(app,'config',return_value=cfg),patch.object(app,'atomic_json') as save:
+            self.assertEqual(panel.click_chat('orca',SimpleNamespace(y=15)),'break')
+            self.assertEqual(save.call_args.args[1]['orca'],{'enabled':True,'sessions':['hidden','visible']})
+
     def test_blank_panel_click_restores_selection_without_erasing_monitored_chats(self):
         panel,tree=self.panel();tree.identify_row.return_value=''
         cfg={'orca':{'enabled':True,'sessions':['visible','temporarily-missing']}}

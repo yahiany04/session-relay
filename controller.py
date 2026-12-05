@@ -2,7 +2,7 @@ from __future__ import annotations
 import ctypes, hashlib, json, math, os, pathlib, threading, time, traceback, uuid
 from concurrent.futures import ThreadPoolExecutor
 from accounts import AccountManager, LOCALDATA, REAL_HOME, ACCOUNT_REFRESH_SECONDS, atomic_json, load_json, normalize_threshold
-from orca_adapter import OrcaAdapter
+from orca_adapter import OrcaAdapter, OrcaHandoffPending, OrcaHandoffSuperseded, goal_progress_preserved
 from recovery_policy import recovery_error, proxy_session, recoverable_goal
 from transcript import permission_policy_equal
 from auto_continue import AutoContinue, stopped_chat
@@ -10,7 +10,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.23'
+VERSION = '1.0.24'
 
 def config():
     try: return load_json(CONFIG)
@@ -112,14 +112,33 @@ def orca_resumed_context_verified(operation, session):
     turn=session.get('turn_id')
     old_turn=before.get('turn_id') or operation.get('originals',{}).get(session.get('id'),{}).get('turn')
     return bool(old_turn and turn and turn!=old_turn and session.get('_context_turn_id')==turn
+        and (not operation.get('orca_stop_receipts') or session.get('_started_turn_id')==turn)
         and before.get('model') and before.get('effort')
         and session.get('model')==before['model'] and session.get('effort')==before['effort']
         and permission_policy_equal(before,session))
 
+def orca_recovery_confirmed(operation, sessions):
+    for sid in operation.get('sessions',[]):
+        rows=[row for row in sessions if row['id']==sid]
+        before=operation.get('orca_recovery_context',{}).get(sid,{})
+        if len(rows)!=1:return False
+        row=rows[0]
+        goal=row.get('_goal')
+        before_goal=operation.get('orca_destination_goals',{}).get(sid,before.get('_goal'))
+        if (row.get('account_key')!=operation.get('target') or row.get('status') not in ('running','idle')
+                or not row.get('connected') or row.get('waiting') or row.get('is_child') or proxy_session(row)
+                or any(row.get(k)!=before.get(k) for k in ('cwd','model_provider','worktree','tab_id','leaf_id'))
+                or not orca_resumed_context_verified(operation,row)
+                or not goal_progress_preserved(before_goal,goal)
+                or row.get('goal_status')!=('active' if before_goal else None)
+                or goal and goal.get('status')!='active'):
+            return False
+    return bool(operation.get('sessions'))
+
 
 def orca_continuation_failed(operation, sessions):
-    # An accepted send plus a different, verifiably failed turn is a settled
-    # outcome, not an uncertain submission. Re-enter normal account selection.
+    # Only a durably acknowledged send can be retired as a verified failure.
+    # An intent is reconciled by retrying its same idempotency key first.
     if operation.get('phase')!='continuation-accepted':return False
     metadata=operation.get('metadata',{});sid=metadata.get('session')
     ordered=operation.get('sessions',[])
@@ -194,6 +213,12 @@ def verified_screen_wait(session, receipt):
         and not session.get('waiting') and not session.get('is_child') and not proxy_session(session)
         and session.get('goal_status') in (None,'active','usage_limited'))
 
+def depleted(quota, threshold):
+    fields=('weekly_remaining',) if quota.get('weekly_only') else ('five_remaining','weekly_remaining')
+    return bool(quota.get('valid') and any(isinstance(quota.get(k),(int,float))
+        and not isinstance(quota[k],bool) and quota[k]<=threshold for k in fields))
+
+
 def needs_switch(session, quota, threshold):
     # An OpenAI login does not control a proxy provider's quota.
     if proxy_session(session): return False
@@ -204,14 +229,31 @@ def needs_switch(session, quota, threshold):
     if session.get('goal_status') == 'usage_limited' and session.get('status') != 'running': return True
     if session.get('status') == 'failed' and recovery_error(session.get('error_kind')):
         if session.get('_screen_quota'):
-            return any(isinstance(quota.get(k), (int, float)) and quota[k] <= threshold for k in ('five_remaining', 'weekly_remaining'))
+            return depleted(quota,threshold)
         return True
     if session.get('status') != 'running' and not (session.get('_continue_on_stop') and session.get('status')=='idle'): return False
-    return any(isinstance(quota.get(k), (int, float)) and quota[k] <= threshold for k in ('five_remaining', 'weekly_remaining'))
+    return depleted(quota,threshold)
 
-def choose_destination(accounts, app, outgoing, occupied, uncertain, threshold, five_hour_only=False):
+def choose_destination(accounts, app, outgoing, occupied, uncertain, threshold, five_hour_only=False,
+                       preferred_keys=()):
     records=[r for r in accounts.records if r['key']!=outgoing and r['key'] not in uncertain
         and (app!='orca' or r.get('orca_id'))]
+
+    def probe(record):
+        home=record.get('orca_home') if app=='orca' else record['home']
+        quota=(accounts.probe_desktop(record,force=True) if app=='codex' and hasattr(accounts,'probe_desktop')
+               else accounts.probe(record,force=True,home=home))
+        accounts.quotas[record['key']]=quota
+        return quota
+
+    if app=='orca' and isinstance(preferred_keys,(list,tuple)) and preferred_keys:
+        candidates={r['key']:r for r in records}
+        for key in dict.fromkeys(key for key in preferred_keys if isinstance(key,str)):
+            record=candidates.get(key)
+            if record and destination_needs_check(accounts.quotas.get(key,{}),threshold):
+                if available(probe(record),threshold):
+                    return record,key in occupied
+        return None,False
     # Exhaust the five-hour tier, including its last shared account, before
     # considering any weekly fallback. Each app still owns its own handoff.
     for fallback in ((False,) if five_hour_only else (False, True)):
@@ -222,11 +264,8 @@ def choose_destination(accounts, app, outgoing, occupied, uncertain, threshold, 
             candidates.sort(key=lambda r:(accounts.quotas.get(r['key'],{}).get('five_remaining') or 0,
                 accounts.quotas.get(r['key'],{}).get('weekly_remaining') or 0),reverse=True)
             for record in candidates:
-                home=record.get('orca_home') if app=='orca' else record['home']
-                quota=(accounts.probe_desktop(record,force=True) if app=='codex' and hasattr(accounts,'probe_desktop')
-                    else accounts.probe(record,force=True,home=home))
                 # A fresh response may move an account to the other tier.
-                accounts.quotas[record['key']] = quota
+                quota=probe(record)
                 if available(quota,threshold) and weekly_fallback(quota) == fallback:return record,sharing
     return None,False
 
@@ -648,8 +687,9 @@ class Controller:
                     if previous.get('id') not in {op['id'] for op in self.completed_handoffs}:self.completed_handoffs.append(previous)
                 if confirmed_interruptions(previous):
                     if previous.get('id') not in {op['id'] for op in self.interruption_receipts}: self.interruption_receipts.append(previous)
-                if previous.get('state') in ('in-progress', 'needs-attention'):
-                    self.attention[previous['app']] = 'A handoff was interrupted. Check this chat before enabling recovery again.'
+                if previous.get('state') in ('in-progress','needs-attention','waiting'):
+                    if previous.get('state')!='waiting':
+                        self.attention[previous['app']] = 'A handoff was interrupted. Check this chat before enabling recovery again.'
                     if previous.get('id') not in {op['id'] for op in self.unresolved}:self.unresolved.append(previous)
             except (OSError, ValueError, KeyError): pass
 
@@ -708,6 +748,12 @@ class Controller:
                 }
         if phase=='orca-exit-confirmed':
             self.journal.setdefault('orca_exit_receipts',{})[metadata['session']]=metadata
+        if phase=='orca-stop-confirmed':
+            self.journal.setdefault('orca_stop_receipts',{})[metadata['session']]=metadata
+        if phase=='orca-destination-verified':
+            self.journal.setdefault('orca_destination_goals',{})[metadata['session']]=metadata['goal']
+        if self.journal.get('app')=='orca' and self.journal.get('state')=='waiting' and phase!='orca-awaiting-turn':
+            self.journal['state']='in-progress'
         if phase=='desktop-recovery-context':
             self.journal['recovery_context']=metadata['context']
             for sid,receipt in metadata.get('interruption_receipts',{}).items():
@@ -741,6 +787,31 @@ class Controller:
     def save_journal(self):
         atomic_json(LOCALDATA / 'operations' / (self.journal['id'] + '.json'), self.journal)
         atomic_json(JOURNAL, self.journal)
+
+    def orca_quota_failure_wait(self, row, quota):
+        account=row.get('account_key')
+        key=f"orca-failure:{row['id']}:{account}"
+        if (row.get('waiting') or row.get('is_child') or proxy_session(row) or not recoverable_goal(row)
+                or not row.get('turn_id') or not (
+                    row.get('status')=='failed' and row.get('error_kind')=='quota' and not row.get('_screen_quota')
+                    or row.get('status') in ('idle','failed') and row.get('goal_status')=='usage_limited')):
+            return False
+        identity=quota_wait_identity(row)
+        receipt=self.quota_waits.get(key)
+        if not isinstance(receipt,dict) or receipt.get('identity')!=identity:
+            receipt={'identity':identity,'reset_at':quota.get('reset_at'),
+                'weekly_reset_at':quota.get('weekly_reset_at'),
+                'allowance_generation':quota.get('_allowance_generation',0)}
+        if depleted(quota,0):receipt=dict(receipt,depleted=True)
+        if self.quota_waits.get(key)!=receipt:
+            self.quota_waits[key]=receipt
+            atomic_json(LOCALDATA/'pending-quota.json',self.quota_waits)
+        return self.orca_account_waiting(row['id'],account,quota)
+
+    def orca_account_waiting(self, sid, key, quota):
+        receipt=self.quota_waits.get(f'orca-failure:{sid}:{key}')
+        return bool(receipt and not allowance_reset_since(receipt,quota)
+            and not (receipt.get('depleted') and available(quota,0)))
 
     def _retry_desktop_open(self, operation, rows):
         # Navigation only. Keep the PRE-SEND phase and its timestamp intact so
@@ -913,6 +984,7 @@ class Controller:
         self.stage='reading configuration'
         cfg = config()
         threshold = normalize_threshold(cfg.get('threshold', 2))
+        orca_priority=cfg.get('orca_account_priority', ())
         if time.time() - self.last_inventory > ACCOUNT_REFRESH_SECONDS:
             self.stage='reading saved accounts'
             self.accounts.inventory(); self.last_inventory = time.time()
@@ -960,9 +1032,10 @@ class Controller:
             getattr(self.adapters[app],'recovery_receipts',{}).get(row['id'])==(row.get('turn_id'),row.get('_settings_fingerprint'))
             for row in rows) for app,rows in discovered.items())
         retrying_desktop=False
+        reconciled_orca=set()
         for operation in list(self.unresolved):
             app=operation['app'];phase=operation.get('phase');metadata=operation.get('metadata',{})
-            safe=phase in ('prepare','desktop-recovery-context')
+            safe=phase in ('prepare','desktop-recovery-context','orca-recovery-context')
             safe=safe or (app=='codex' and phase=='desktop-continuation-cancelled' and metadata.get('not_submitted') is True)
             orca_superseded=orca_interrupt_superseded(operation,discovered.get(app,[])) if app=='orca' else False
             safe=safe or orca_superseded
@@ -1079,19 +1152,58 @@ class Controller:
                                 # Submission changed the durable phase. Never let
                                 # this cycle's old pause metadata clear its intent.
                                 continue
-            if app == 'orca':
-                # A user may have recovered the chat manually in a new pane.
-                # Verify the actual native account; never replay that handoff.
-                rows = {s['id']:s for s in discovered.get(app, [])}
-                safe = bool(operation.get('sessions')) and all(
-                    sid in rows and rows[sid].get('account_key') == operation.get('target')
-                    and rows[sid].get('status') in ('running', 'idle')
-                    and not rows[sid].get('waiting') and not rows[sid].get('is_child') and not proxy_session(rows[sid])
-                    and orca_resumed_context_verified(operation,rows[sid])
-                    and rows[sid].get('connected') and (sid in operation.get('recovered_sessions',[])
-                        or rows[sid].get('terminal') != (operation.get('originals',{}).get(sid,{}).get('terminal') or metadata.get('terminal'))
-                        or (operation.get('originals',{}).get(sid,{}).get('turn') and rows[sid].get('turn_id') != operation['originals'][sid]['turn']))
-                    for sid in operation.get('sessions', [])) or safe
+            orca_waiting=False
+            orca_superseded_stop=False
+            if app=='orca':
+                verified=orca_recovery_confirmed(operation,discovered.get(app,[]))
+                # Older intents can be retired after native work is verified. New
+                # operations also record a complete handoff and its quota window.
+                recovered=verified and bool(operation.get('orca_stop_receipts'))
+                safe=safe or verified
+                target=self.accounts.find(operation.get('target'))
+                reconcile=getattr(self.adapters[app],'reconcile_handoff',None)
+                if (not safe and reconcile and target and setting.get('enabled')
+                        and len(operation.get('sessions',[]))==1
+                        and set(operation['sessions'])<=set(setting.get('sessions',[]))
+                and phase in ('orca-goal-paused','orca-goal-pause-intent','orca-awaiting-turn','orca-stop-confirmed','select-account','quit-codex','orca-exit-confirmed','preserve-session',
+                                      'resume-process','resume-process-created','verify-account','verify-account-intent','verify-account-sent',
+                                      'orca-destination-verified','send-continuation','continuation-accepted')):
+                    self.keep_awake=True
+                    quota=self.accounts.probe(target,home=target.get('orca_home'))
+                    current_source=next((r for r in discovered.get(app,[]) if r['id']==operation['sessions'][0]),None)
+                    outgoing=self.accounts.find(operation.get('outgoing'))
+                    source_context=(operation.get('orca_recovery_context') or {}).get(operation['sessions'][0],{})
+                    outgoing_quota=(self.accounts.probe(outgoing,force=True,
+                        home=source_context.get('home') or current_source.get('home')) if outgoing and current_source else {})
+                    native_failure=bool(current_source and current_source.get('status')=='failed'
+                        and current_source.get('error_kind')=='quota' and not current_source.get('_screen_quota'))
+                    settling=phase in ('resume-process','resume-process-created','verify-account','verify-account-intent',
+                        'verify-account-sent','orca-destination-verified','send-continuation','continuation-accepted')
+                    quota_ok=available(quota,0) or phase in ('send-continuation','continuation-accepted')
+                    if (quota_ok and current_source
+                            and (settling or current_source.get('status')!='running'
+                                and (native_failure or depleted(outgoing_quota,0)))):
+                        self.journal=operation
+                        try:
+                            recovered=reconcile(operation,target,self.journal_phase)
+                            safe=safe or recovered
+                            if recovered:reconciled_orca.update(operation['sessions'])
+                            else:messages[app]='Waiting for the current Orca turn to settle before switching'
+                        except OrcaHandoffSuperseded as exc:
+                            orca_superseded_stop=True
+                            safe=True
+                            operation['reconciliation']=str(exc)
+                            self.note(str(exc))
+                        except Exception as exc:
+                            self.diagnose(self.stage,exc)
+                            if operation.get('state')=='in-progress':
+                                operation['state']='needs-attention'
+                                self.attention[app]=str(exc)[:180]
+                                self.save_journal()
+                    else:
+                        orca_waiting=True
+                if orca_waiting:
+                    messages[app]=allowance_wait_message(self.accounts.quotas.values())
             if app=='codex' and startup_selected and phase=='desktop-interrupt-confirmed':
                 row=next((s for s in discovered[app] if s['id']==metadata.get('session')),None)
                 before=operation.get('recovery_context',{}).get(metadata.get('session'))
@@ -1146,6 +1258,8 @@ class Controller:
                             row=next(row for row in discovered[app] if row['id']==sid)
                             self.adapters[app].recovery_receipts[sid]=(row['turn_id'],row['_settings_fingerprint'])
                 operation['state']='complete' if recovered or native_working else 'reconciled-after-quota-failure' if failed_after_send or new_startup_failure else 'reconciled-before-continuation'
+                if orca_superseded_stop:
+                    operation['state']='reconciled-native-stop'
                 if startup_failed:
                     operation['reconciliation']='Verified original owners stopped on quota/login failure before any continuation; reassessing normal recovery.'
                 if failed_after_send:self.note(app.title()+': continuation reached a verified new usage/login failure; checking available accounts again.')
@@ -1166,7 +1280,7 @@ class Controller:
                     self.note('Codex: the chat resumed in a verified new turn; preserving it and recovering the relay-paused chats.')
                 if recovered:
                     operation['recovered_sessions']=list(operation['sessions'])
-                    self.note('Codex: verified the recovered chats after delayed startup.')
+                    self.note(app.title()+': verified the recovered chat after delayed startup.')
                 atomic_json(LOCALDATA/'operations'/(operation['id']+'.json'),operation)
                 if JOURNAL.exists() and load_json(JOURNAL).get('id')==operation['id']:atomic_json(JOURNAL,operation)
                 self.unresolved.remove(operation)
@@ -1176,6 +1290,7 @@ class Controller:
             atomic_json(STATUS, {'updated_at': time.time(), 'pid': os.getpid(), 'messages': {a:'Checking saved account allowances…' for a in self.adapters},
                 'sessions': {a:[{k:s.get(k) for k in ('id','title','status','goal_status','waiting','model','effort','supported','account_key')} for s in values] for a,values in discovered.items()}, 'accounts':[], 'logs':[], 'attention':{}})
         for app, adapter in self.adapters.items():
+            app_threshold=0 if app=='orca' else threshold
             setting = cfg.get(app, {})
             if not setting.get('enabled'):
                 continue
@@ -1187,11 +1302,14 @@ class Controller:
             blocked = {sid for op in self.unresolved if op['app'] == app for sid in op.get('sessions', []) if sid not in op.get('recovered_sessions',[])}
             if app=='codex':blocked.update(self.auto_continue.pending_ids())
             if app=='codex' and self.auto_continue.invalid:blocked.update(setting.get('sessions',[]))
-            sessions = [s for s in discovered[app] if s['id'] in selected and s['id'] not in blocked]
+            sessions = [s for s in discovered[app] if s['id'] in selected and s['id'] not in blocked
+                and not (app=='orca' and s['id'] in reconciled_orca)]
             if not selected:
                 messages[app] = 'Select chats before enabling automation'; continue
             if not sessions:
-                messages[app] = ('Selected chats need handoff recovery review' if blocked & selected else
+                messages[app] = messages[app] if messages.get(app,'').startswith(('Waiting for allowance',
+                    'Waiting for an available','Waiting for the current Orca')) else (
+                    'Selected chats need handoff recovery review' if blocked & selected else
                     'Reopening selected chats; retrying every minute.' if app=='codex' and reattaching else
                     'Waiting for selected chats to attach; check their panes for an exit or ownership conflict'); continue
             other = 'codex' if app == 'orca' else 'orca'
@@ -1199,6 +1317,7 @@ class Controller:
             if other == 'codex': reserved.add(self.accounts.current_desktop_key())
             groups = {}
             return_groups = set()
+            quota_blocked=set()
             current_quotas = {}
             for session in sessions:
                 if session.get('supported') is False or (session.get('connected') is False and not session.get('_exited_pane')):continue
@@ -1213,8 +1332,10 @@ class Controller:
                     # response instead of queuing another forced network probe.
                     current_quotas[probe_key] = self.accounts.probe(record, force=False, home=home)
                 quota = current_quotas[probe_key]
+                if app=='orca' and self.orca_quota_failure_wait(session,quota):
+                    quota_blocked.add(key)
                 pending_key=app+':'+session['id']
-                eligible=needs_switch(session,quota,threshold)
+                eligible=needs_switch(session,quota,app_threshold)
                 if eligible and session.get('_screen_quota') and session.get('status')=='failed':
                     receipt=quota_wait_identity(session)
                     if self.quota_waits.get(pending_key)!=receipt:
@@ -1227,14 +1348,16 @@ class Controller:
                 receipt=getattr(adapter,'recovery_receipts',{}).get(session['id'])
                 if eligible or pending or (receipt==(session.get('turn_id'),session.get('_settings_fingerprint')) and session['status']=='interrupted'):
                     groups.setdefault(key, []).append(session)
-                elif can_return_from_weekly(session, quota) and any(
+                elif app!='orca' and can_return_from_weekly(session, quota) and any(
                     r['key'] != key and (app != 'orca' or r.get('orca_id')) and
                     destination_needs_check(self.accounts.quotas.get(r['key'], {}), threshold) and
                     not weekly_fallback(self.accounts.quotas.get(r['key'],{})) for r in self.accounts.records):
                     groups.setdefault(key, []).append(session)
                     return_groups.add(key)
             messages[app] = f'Monitoring {len(sessions)} selected chat(s)'
-            for outgoing, affected in groups.items():
+            group_items=(groups.items() if app!='orca' else
+                ((key,[row]) for key,rows in groups.items() for row in rows))
+            for outgoing, affected in group_items:
                 # A real usage/login failure still follows normal recovery if
                 # another working chat on the same account requested a return.
                 returning = outgoing in return_groups and all(can_return_from_weekly(s,
@@ -1262,25 +1385,33 @@ class Controller:
                 self.publish(discovered, messages)
                 self.stage='checking available saved accounts'
                 uncertain.update(quota_failed_target_keys(app,affected,self.recovery_attempts+self.auto_continue.failures(),self.accounts.quotas))
+                if app=='orca':
+                    uncertain.update(r['key'] for r in self.accounts.records if any(
+                        self.orca_account_waiting(s['id'],r['key'],self.accounts.quotas.get(r['key'],{}))
+                        for s in affected))
+                outgoing_quota=next((q for (key,_),q in current_quotas.items() if key==outgoing),{})
+                retry_original=(outgoing not in uncertain and outgoing not in quota_blocked
+                    and available(outgoing_quota,app_threshold)
+                    and same_account_retry_allowed(app,affected,outgoing_quota,self.recovery_attempts+self.auto_continue.failures()))
                 # The background refresh owns inventory probes. Failed saved
                 # credentials must not stall every active chat for minutes.
                 if in_place:target,sharing=self.accounts.find(outgoing),False
-                else:target,sharing=choose_destination(self.accounts,app,outgoing,reserved,uncertain,threshold,five_hour_only=returning)
-                if not target and not returning:
-                    quota=next((q for (key,_),q in current_quotas.items() if key==outgoing),{})
-                    if (outgoing not in uncertain and available(quota,threshold)
-                            and same_account_retry_allowed(app,affected,quota,self.recovery_attempts+self.auto_continue.failures())):
-                        target=self.accounts.find(outgoing)
-                        in_place=app=='codex' and in_place_recovery_eligible(affected)
+                elif app=='orca' and orca_priority and outgoing==orca_priority[0] and retry_original:
+                    target,sharing=self.accounts.find(outgoing),False
+                else:target,sharing=choose_destination(self.accounts,app,outgoing,reserved,uncertain,app_threshold,
+                    five_hour_only=returning,preferred_keys=orca_priority)
+                if not target and not returning and retry_original:
+                    target=self.accounts.find(outgoing)
+                    in_place=app=='codex' and in_place_recovery_eligible(affected)
                 if returning and not target:
                     messages[app] = f'Monitoring {len(sessions)} selected chat(s); using weekly fallback'
                     continue
                 if sharing:self.note(f'{app.title()}: using the other app\'s account because no separate usable account remains.')
-                if not target and cfg.get('included_resets',False):
+                if not target and cfg.get('included_resets',False) and not (app=='orca' and orca_priority):
                     from reset_bank import restore_allowance
                     messages[app]='Checking included usage resets';self.publish(discovered,messages)
                     try:
-                        target=restore_allowance(self.accounts,[r for r in self.accounts.records if (app!='orca' or r.get('orca_id'))],reserved,threshold,available)
+                        target=restore_allowance(self.accounts,[r for r in self.accounts.records if (app!='orca' or r.get('orca_id'))],reserved,app_threshold,available)
                         if target:self.note('Applied an included usage reset; allowance verified.')
                     except Exception as exc:
                         messages[app]=str(exc)[:160];continue
@@ -1292,7 +1423,7 @@ class Controller:
                     # account is a destination too, and needs a final fresh check.
                     home=(target.get('orca_home') or affected[0].get('home')) if app=='orca' else REAL_HOME
                     quota=self.accounts.probe(target,force=True,home=home)
-                    if not available(quota,threshold):
+                    if not available(quota,app_threshold):
                         messages[app]=allowance_wait_message(self.accounts.quotas.values())
                         continue
                 # Re-read selection immediately before any mutation.
@@ -1335,6 +1466,14 @@ class Controller:
                     if app=='codex' and outgoing!=target['key']:self.completed_handoffs.append(dict(self.journal))
                     self.note(f'{app.title()}: recovered {len(ids)} chat(s).')
                     messages[app] = f'Recovered {len(ids)} chat(s); monitoring'
+                except OrcaHandoffPending as exc:
+                    self.journal['state']='waiting'
+                    self.unresolved.append(self.journal)
+                    messages[app]=str(exc)
+                except OrcaHandoffSuperseded as exc:
+                    self.journal['state']='reconciled-native-stop'
+                    self.journal['reconciliation']=str(exc)
+                    messages[app]=str(exc)
                 except Exception as exc:
                     self.diagnose(self.stage,exc)
                     # Never replay a partially confirmed mutation automatically.

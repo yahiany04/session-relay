@@ -106,6 +106,7 @@ class PanelLayout(unittest.TestCase):
             self.assertEqual(table.get_children(), ('extra',))
             x, y, width, height = table.bbox('extra', 'monitor')
             table.event_generate('<Button-1>', x=x+width//2, y=y+height//2)
+            table.event_generate('<ButtonRelease-1>', x=x+width//2, y=y+height//2)
             panel.root.update()
             panel.update_status()
             self.assertEqual(load_json(self.config_path)['codex']['sessions'], ['existing', 'hidden', 'extra'])

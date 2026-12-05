@@ -34,15 +34,24 @@ New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
 New-Item -ItemType Directory -Path $distRoot -Force | Out-Null
 
 if ($env:OS -ne 'Windows_NT') { throw 'This build script requires Windows.' }
-$pythonLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
-if ($pythonLauncher) {
-    $basePython = $pythonLauncher.Source
-    $pythonLauncherArgs = @('-3.11')
-} else {
-    $pythonLauncher = Get-Command python.exe -ErrorAction SilentlyContinue
-    if (-not $pythonLauncher) { throw 'Python 3.11 x64 is required to build Session Relay.' }
-    $basePython = $pythonLauncher.Source
+$pythonOverride = $env:SESSION_RELAY_PYTHON
+if ($pythonOverride) {
+    $basePython = [IO.Path]::GetFullPath($pythonOverride)
+    if (-not (Test-Path -LiteralPath $basePython -PathType Leaf)) {
+        throw "SESSION_RELAY_PYTHON does not point to a Python executable: $basePython"
+    }
     $pythonLauncherArgs = @()
+} else {
+    $pythonLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($pythonLauncher) {
+        $basePython = $pythonLauncher.Source
+        $pythonLauncherArgs = @('-3.11')
+    } else {
+        $pythonLauncher = Get-Command python.exe -ErrorAction SilentlyContinue
+        if (-not $pythonLauncher) { throw 'Python 3.11 x64 is required to build Session Relay.' }
+        $basePython = $pythonLauncher.Source
+        $pythonLauncherArgs = @()
+    }
 }
 $pythonIdentityOutput = & $basePython @pythonLauncherArgs -c 'import sys,struct; print(str(sys.version_info[0])+chr(46)+str(sys.version_info[1])+chr(124)+str(struct.calcsize(chr(80))*8))'
 $pythonExitCode = $LASTEXITCODE

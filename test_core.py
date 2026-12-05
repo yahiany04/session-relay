@@ -81,6 +81,23 @@ class Quotas(unittest.TestCase):
             self.assertFalse(needs_switch(row,self.window(five=100),2))
 
 class GoalTransfer(unittest.TestCase):
+    def test_orca_profiles_share_a_configured_goal_database(self):
+        with tempfile.TemporaryDirectory() as root:
+            root=pathlib.Path(root)
+            sqlite_home=root/'shared state';sqlite_home.mkdir()
+            profiles=[root/'old',root/'new']
+            for profile in profiles:
+                profile.mkdir()
+                (profile/'config.toml').write_text(f"sqlite_home = '{sqlite_home}'\n",encoding='utf-8')
+            with database_connection(sqlite_home/'goals_1.sqlite') as db:
+                db.execute('CREATE TABLE thread_goals (thread_id TEXT PRIMARY KEY, goal_id TEXT, status TEXT)')
+                db.execute("INSERT INTO thread_goals VALUES ('s','g','paused')")
+            goal=read_goal(profiles[0],'s')
+            transfer_goal(*profiles,'s',expected=goal)
+            self.assertEqual(goal,{'thread_id':'s','goal_id':'g','status':'paused'})
+            self.assertEqual(read_goal(profiles[1],'s'),goal)
+            self.assertFalse(any((p/'goals_1.sqlite').exists() for p in profiles))
+
     def test_preserves_accounting_and_rejects_newer_goal(self):
         with tempfile.TemporaryDirectory() as root:
             old=pathlib.Path(root)/'old';new=pathlib.Path(root)/'new';old.mkdir();new.mkdir()
