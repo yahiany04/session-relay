@@ -114,7 +114,12 @@ class QuotaLoop(unittest.TestCase):
         self.assertTrue(controller.destination_needs_check({},2))
 
     def test_all_accounts_depleted_then_another_account_recovers(self):
-        with self.environment('orca') as (c,accounts,adapter,root,_cfg):
+        with self.environment('orca') as (c,accounts,adapter,root,cfg):
+            cfg['orca_account_priority']=['only']
+            c.cycle()
+            self.assertEqual(adapter.calls,[])
+            self.assertIn('stay queued',json.loads((root/'status.json').read_text())['messages']['orca'])
+            # The account is saved after monitoring starts, without editing priorities.
             accounts.records.append(dict(accounts.records[0],key='second',orca_id='native-second'))
             accounts.quotas['second']=accounts.quota(0,100)
             c.cycle();self.assertEqual(adapter.calls,[])
@@ -156,7 +161,7 @@ class QuotaLoop(unittest.TestCase):
                         fallback_only=True),
                     'five-hour':dict(accounts.quota(five_remaining,100),fallback_only=False),
                 }
-                cfg['orca_account_priority']=['trav','weekly','five-hour']
+                cfg['orca_account_priority']=['trav','weekly']
                 adapter.rows[0].update(account_key='trav',status='failed',error_kind='quota')
                 c.cycle()
                 self.assertEqual(adapter.calls,[('rotate',['chat'],expected)])
@@ -175,7 +180,7 @@ class QuotaLoop(unittest.TestCase):
                 # should trigger the return without waiting for the weekly cap.
                 'five-hour':accounts.quota(1,100),
             }
-            cfg.update(threshold=2,orca_account_priority=['weekly','five-hour'])
+            cfg.update(threshold=2,orca_account_priority=['weekly'])
             chat=adapter.rows[0]
             chat.update(account_key='weekly',status='running',error_kind=None,
                 goal_status='active',waiting=False)
@@ -228,11 +233,13 @@ class QuotaLoop(unittest.TestCase):
                 unlisted=accounts.quota(100,100))
             c.cycle()
             self.assertEqual(adapter.calls,[])
-            accounts.quotas.update(only=accounts.quota(0,100),sky=dict(accounts.quota(100,100),weekly_remaining=0))
+            accounts.quotas.update(only=accounts.quota(0,100),sky=dict(accounts.quota(100,100),weekly_remaining=0),
+                unlisted=accounts.quota(0,100))
             c.cycle()
             self.assertEqual(adapter.calls,[])
             self.assertIn('stay queued',json.loads((root/'status.json').read_text())['messages']['orca'])
             accounts.quotas['sky']=dict(accounts.quota(100,200),weekly_remaining=1)
+            accounts.quotas['unlisted']=accounts.quota(100,200)
             c.cycle()
             self.assertEqual(adapter.calls,[('rotate',['chat'],'sky')])
             accounts.quotas['only']=accounts.quota(100,200)

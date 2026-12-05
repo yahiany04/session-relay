@@ -10,7 +10,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.28'
+VERSION = '1.0.29'
 
 def config():
     try: return load_json(CONFIG)
@@ -41,10 +41,8 @@ def destination_needs_check(quota, threshold):
     return now-checked>=ACCOUNT_REFRESH_SECONDS or any(isinstance(quota.get(field),(int,float)) and
         checked<quota[field]<=now for field in ('reset_at','weekly_reset_at'))
 
-def has_five_hour_destination(accounts, app, outgoing, threshold, preferred_keys=()):
-    preferred=set(preferred_keys) if app=='orca' and preferred_keys else None
-    return any(r['key']!=outgoing and (app!='orca' or r.get('orca_id') and
-            (preferred is None or r['key'] in preferred)) and
+def has_five_hour_destination(accounts, app, outgoing, threshold):
+    return any(r['key']!=outgoing and (app!='orca' or r.get('orca_id')) and
         not weekly_fallback(accounts.quotas.get(r['key'],{})) and
         destination_needs_check(accounts.quotas.get(r['key'],{}),threshold)
         for r in accounts.records)
@@ -268,20 +266,21 @@ def choose_destination(accounts, app, outgoing, occupied, uncertain, threshold, 
         return quota
 
     if app=='orca' and isinstance(preferred_keys,(list,tuple)) and preferred_keys:
-        candidates={r['key']:r for r in records}
-        usable={False:[],True:[]}
-        for key in dict.fromkeys(key for key in preferred_keys if isinstance(key,str)):
-            record=candidates.get(key)
-            if not record:continue
+        order={key:index for index,key in enumerate(dict.fromkeys(
+            key for key in preferred_keys if isinstance(key,str)))}
+        records.sort(key=lambda record: (order.get(record['key'],len(order)),record['key'] in occupied))
+        weekly_target=None
+        for record in records:
+            key=record['key']
             quota=accounts.quotas.get(key,{})
-            if destination_needs_check(quota,threshold):quota=probe(record)
-            if available(quota,threshold):
-                usable[weekly_fallback(quota)].append((record,key in occupied))
-        # Five-hour accounts always beat weekly-only fallback accounts, while
-        # preserving the user's order within each tier.
-        for fallback in (False,True):
-            if usable[fallback]:return usable[fallback][0]
-        return None,False
+            if not destination_needs_check(quota,threshold):continue
+            quota=probe(record)
+            if not available(quota,threshold):continue
+            if not weekly_fallback(quota):
+                return record,key in occupied
+            if not five_hour_only and weekly_target is None:
+                weekly_target=record,key in occupied
+        return weekly_target or (None,False)
     # Exhaust the five-hour tier, including its last shared account, before
     # considering any weekly fallback. Each app still owns its own handoff.
     for fallback in ((False,) if five_hour_only else (False, True)):
@@ -1389,7 +1388,7 @@ class Controller:
                 if eligible or pending or (receipt==(session.get('turn_id'),session.get('_settings_fingerprint')) and session['status']=='interrupted'):
                     groups.setdefault(key, []).append(session)
                 elif can_return_from_weekly(session, quota) and has_five_hour_destination(
-                        self.accounts,app,key,app_threshold,orca_priority):
+                        self.accounts,app,key,app_threshold):
                     groups.setdefault(key, []).append(session)
                     return_groups.add(key)
             messages[app] = f'Monitoring {len(sessions)} selected chat(s)'
@@ -1434,7 +1433,8 @@ class Controller:
                 # The background refresh owns inventory probes. Failed saved
                 # credentials must not stall every active chat for minutes.
                 if in_place:target,sharing=self.accounts.find(outgoing),False
-                elif app=='orca' and orca_priority and outgoing==orca_priority[0] and retry_original:
+                elif (app=='orca' and orca_priority and outgoing==orca_priority[0] and retry_original
+                        and not weekly_fallback(outgoing_quota)):
                     target,sharing=self.accounts.find(outgoing),False
                 else:target,sharing=choose_destination(self.accounts,app,outgoing,reserved,uncertain,app_threshold,
                     five_hour_only=returning,preferred_keys=orca_priority)

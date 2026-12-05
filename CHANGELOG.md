@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.29
+
+- Use Orca account priorities as preferences and discover newly saved accounts automatically. Prefer usable five-hour accounts over weekly fallback and keep weekly work running when no five-hour account is ready.
+
 ## 1.0.28
 
 - Clear an obsolete Orca interrupt when newer work in the same chat, workspace and Goal proves it superseded the interrupt, including after Orca recreates the terminal.

@@ -26,6 +26,22 @@ class DestinationAccounts:
 
 
 class Isolation(unittest.TestCase):
+    def test_orca_preferences_do_not_return_to_another_weekly_account(self):
+        weekly=dict(GOOD,five_remaining=None,weekly_only=True)
+        m=DestinationAccounts({'shared':BAD})
+        m.quotas['separate']=weekly
+        target,shared=controller.choose_destination(m,'orca','outgoing',set(),set(),0,
+            five_hour_only=True,preferred_keys=['separate','shared'])
+        self.assertIsNone(target)
+        self.assertFalse(shared)
+
+    def test_orca_preferred_account_wins_within_the_same_allowance_type(self):
+        m=DestinationAccounts()
+        target,shared=controller.choose_destination(m,'orca','outgoing',{'shared'},set(),0,
+            preferred_keys=['outgoing','shared'])
+        self.assertEqual(target['key'],'shared')
+        self.assertTrue(shared)
+
     def test_five_hour_tier_including_shared_precedes_separate_weekly(self):
         m=DestinationAccounts();m.quotas['separate']=dict(GOOD,five_remaining=None,weekly_only=True)
         target,shared=controller.choose_destination(m,'orca','outgoing',{'shared'},set(),2)
