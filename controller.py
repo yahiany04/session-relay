@@ -10,7 +10,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.27'
+VERSION = '1.0.28'
 
 def config():
     try: return load_json(CONFIG)
@@ -180,20 +180,33 @@ def orca_continuation_failed(operation, sessions):
             for k in ('tokens_used','time_used_seconds')))
 
 def orca_interrupt_superseded(operation, sessions):
-    """Retire a pre-quit interrupt intent only after every original pane moved on."""
+    """Retire a pre-quit interrupt once newer native work is verified."""
     if operation.get('app')!='orca' or operation.get('phase')!='interrupt' or not operation.get('sessions'):return False
-    rows={row['id']:row for row in sessions}
     for sid in operation['sessions']:
-        row=rows.get(sid);before=operation.get('orca_recovery_context',{}).get(sid)
+        matches=[row for row in sessions if row['id']==sid]
+        row=matches[0] if len(matches)==1 else None
+        before=operation.get('orca_recovery_context',{}).get(sid)
         if (not row or not before or not orca_resumed_context_verified(operation,row)
                 or row.get('status') not in ('running','idle','failed')
                 or row.get('status')=='failed' and not recovery_error(row.get('error_kind'))
                 or row.get('waiting') or row.get('is_child') or proxy_session(row)
                 or row.get('connected') is not True or row.get('supported') is not True
                 or row.get('account_key')!=operation.get('outgoing')
-                or any(not before.get(k) or row.get(k)!=before[k] for k in ('terminal','incarnation','pty_id','home','cwd'))
+                or any(not before.get(k) or row.get(k)!=before[k] for k in ('home','cwd'))
                 or row.get('model_provider')!=before.get('model_provider')
                 or row.get('goal_status') not in (None,'active','usage_limited')):return False
+        pane_fields=('terminal','incarnation','pty_id')
+        same_pane=all(before.get(k) and row.get(k)==before[k] for k in pane_fields)
+        if not same_pane:
+            # Orca can rebuild a terminal in the same workspace and tab. A
+            # later transcript start proves there is no old pause to replay.
+            started=row.get('_turn_started_at_ms')
+            interrupted_at=operation.get('updated_at')
+            if (not all(row.get(k) for k in pane_fields)
+                    or not all(before.get(k) and row.get(k)==before[k] for k in ('worktree','tab_id','leaf_id'))
+                    or row.get('_started_turn_id')!=row['turn_id']
+                    or not isinstance(started,(int,float)) or not isinstance(interrupted_at,(int,float))
+                    or not started>interrupted_at*1000):return False
         old=before.get('_goal');new=row.get('_goal')
         if old is None or new is None:
             if old is not None or new is not None:return False
@@ -1004,7 +1017,17 @@ class Controller:
             self.stage='reading saved accounts'
             self.accounts.inventory(); self.last_inventory = time.time()
         discovered, messages = {}, {};reattaching=False
+        desktop_recovery_pending=any(op.get('app')=='codex'
+            for op in self.unresolved+self.interruption_receipts)
         for app, adapter in self.adapters.items():
+            setting=cfg.get(app,{})
+            if (app=='codex' and not setting.get('enabled') and not setting.get('sessions')
+                    and not desktop_recovery_pending):
+                # Saved chat choices come from the catalog in publish().
+                # Orca still checks Desktop account ownership at handoff time.
+                discovered[app]=[]
+                messages[app]='Monitoring disabled'
+                continue
             self.stage='checking '+app+' chats'
             try:
                 discovered[app] = adapter.discover()
@@ -1251,7 +1274,7 @@ class Controller:
                         safe = False; break
             if safe:
                 if orca_superseded:
-                    operation['reconciliation']='The original interrupt was superseded by verified newer turns in the same panes; no continuation replayed.'
+                    operation['reconciliation']='Verified newer Orca turns superseded the original interrupt; no continuation replayed.'
                     self.note('Orca: cleared an old interrupt failure after verifying newer native work; monitoring current turns.')
                 if app=='codex' and failed_after_send:
                     # The failure attestation also verified each unsent sibling.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.28
+
+- Clear an obsolete Orca interrupt when newer work in the same chat, workspace and Goal proves it superseded the interrupt, including after Orca recreates the terminal.
+- Skip routine live Codex Desktop checks when Desktop monitoring is disabled with no selected chats or pending recovery.
+
 ## 1.0.27
 
 - Keep headless version probes from crashing when a windowed Windows process inherits an invalid stdout handle.

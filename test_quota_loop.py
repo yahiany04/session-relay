@@ -269,6 +269,58 @@ class QuotaLoop(unittest.TestCase):
             'orca_recovery_context':{'chat':before}}
         self.assertFalse(controller.orca_interrupt_superseded(operation,[paused]))
 
+    def test_recreated_orca_terminal_clears_legacy_block_and_can_switch_at_zero(self):
+        with self.environment('orca') as (c,accounts,adapter,root,cfg):
+            target=dict(accounts.records[0],key='backup',orca_id='native-backup')
+            accounts.records.append(target)
+            accounts.find=lambda key:next((record for record in accounts.records if record['key']==key),None)
+            accounts.quotas.update(only=accounts.quota(66,100),backup=accounts.quota(0,100))
+            cfg['orca_account_priority']=['only','backup']
+            goal={'goal_id':'same-goal','status':'active','token_budget':1000,
+                'tokens_used':12,'time_used_seconds':30}
+            row=adapter.rows[0]
+            row.update(status='running',error_kind=None,goal_status='active',_goal=goal,
+                terminal='original',incarnation='original-inc',pty_id='original-pty',
+                model='chosen',effort='high',cwd=str(root),worktree='worktree',
+                tab_id='tab',leaf_id='leaf',approval_policy='never',
+                sandbox_policy={'type':'danger-full-access'})
+            operation={'id':'legacy','state':'needs-attention','app':'orca','phase':'interrupt',
+                'sessions':['chat'],'outgoing':'only','target':'backup','updated_at':100,
+                'orca_recovery_context':{'chat':dict(row)}}
+            row.update(terminal='reopened',incarnation='new-inc',pty_id='new-pty',
+                turn_id='later',_started_turn_id='later',_context_turn_id='later',
+                _turn_started_at_ms=101000,_goal=dict(goal,tokens_used=15))
+            for changed in ({'goal_status':'paused'},{'status':'interrupted'},
+                    {'_turn_started_at_ms':100000},{'_started_turn_id':None},
+                    {'leaf_id':'other'},{'worktree':'other'},
+                    {'_goal':dict(goal,goal_id='other')},{'_goal':dict(goal,tokens_used=11)}):
+                with self.subTest(changed=changed):
+                    self.assertFalse(controller.orca_interrupt_superseded(operation,[dict(row,**changed)]))
+            self.assertFalse(controller.orca_interrupt_superseded(operation,[row,row]))
+
+            (root/'operations').mkdir()
+            history=root/'operations/legacy.json'
+            history.write_text(json.dumps(operation))
+            monitor=controller.Controller(accounts,c.adapters)
+            monitor.refresh_started=time.time()
+            try:
+                monitor.cycle()
+                self.assertEqual(json.loads(history.read_text())['state'],'reconciled-before-continuation')
+                self.assertFalse(monitor.unresolved)
+                self.assertEqual(adapter.calls,[])
+
+                accounts.quotas['only']['five_remaining']=0
+                monitor.cycle()
+                self.assertEqual(adapter.calls,[])
+                self.assertIn('stay queued',json.loads((root/'status.json').read_text())['messages']['orca'])
+
+                accounts.quotas['backup']['five_remaining']=100
+                monitor.cycle()
+                self.assertEqual(adapter.calls,[('rotate',['chat'],'backup')])
+                self.assertEqual(row['_goal']['goal_id'],'same-goal')
+            finally:
+                monitor.refresh_pool.shutdown(wait=True)
+
     def test_verified_screen_failure_survives_reset_and_monitor_restart(self):
         with self.environment('orca') as (c,accounts,adapter,root,_cfg):
             adapter.rows[0]['_screen_quota']=True

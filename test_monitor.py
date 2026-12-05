@@ -29,6 +29,27 @@ class Adapter:
     def discover(self): return self.rows
 
 class Monitor(unittest.TestCase):
+    def test_disabled_unselected_desktop_lists_saved_chats_without_live_polling(self):
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder)
+            cfg={'codex':{'enabled':False,'sessions':[]}}
+            desktop=Adapter([])
+            desktop.discover=Mock(side_effect=AssertionError('Unexpected live Desktop poll'))
+            desktop.selectable_sessions=Mock(return_value=[{'id':'saved','status':'Open in Codex'}])
+            with patch.object(controller,'LOCALDATA',root),patch.object(controller,'STATUS',root/'status.json'),patch.object(controller,'JOURNAL',root/'journal.json'),patch.object(controller,'config',return_value=cfg),patch.object(controller.Controller,'refresh_accounts',return_value=None):
+                c=controller.Controller(Accounts(),{'codex':desktop,'orca':Adapter([])})
+                try:
+                    c.cycle()
+                    desktop.discover.assert_not_called()
+                    status=json.loads((root/'status.json').read_text())
+                    self.assertEqual(status['messages']['codex'],'Monitoring disabled')
+                    self.assertEqual(status['selectable_sessions']['codex'][0]['id'],'saved')
+                    self.assertFalse(c.logs)
+                finally:
+                    c.refresh_pool.shutdown(wait=True)
+
     def test_proven_unsent_cancelled_continue_does_not_leave_a_recovery_block(self):
         with tempfile.TemporaryDirectory() as folder:
             root=pathlib.Path(folder);(root/'operations').mkdir();path=root/'operations/cancelled.json'
