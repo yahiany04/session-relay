@@ -248,11 +248,18 @@ def choose_destination(accounts, app, outgoing, occupied, uncertain, threshold, 
 
     if app=='orca' and isinstance(preferred_keys,(list,tuple)) and preferred_keys:
         candidates={r['key']:r for r in records}
+        usable={False:[],True:[]}
         for key in dict.fromkeys(key for key in preferred_keys if isinstance(key,str)):
             record=candidates.get(key)
-            if record and destination_needs_check(accounts.quotas.get(key,{}),threshold):
-                if available(probe(record),threshold):
-                    return record,key in occupied
+            if not record:continue
+            quota=accounts.quotas.get(key,{})
+            if destination_needs_check(quota,threshold):quota=probe(record)
+            if available(quota,threshold):
+                usable[weekly_fallback(quota)].append((record,key in occupied))
+        # Five-hour accounts always beat weekly-only fallback accounts, while
+        # preserving the user's order within each tier.
+        for fallback in (False,True):
+            if usable[fallback]:return usable[fallback][0]
         return None,False
     # Exhaust the five-hour tier, including its last shared account, before
     # considering any weekly fallback. Each app still owns its own handoff.

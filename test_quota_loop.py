@@ -141,6 +141,26 @@ class QuotaLoop(unittest.TestCase):
             self.assertEqual(chat['id'],'chat')
             self.assertEqual(chat['account_key'],'sky')
 
+    def test_orca_uses_five_hour_account_before_weekly_only_fallback(self):
+        for five_remaining,expected in ((40,'five-hour'),(0,'weekly')):
+            with self.subTest(five_remaining=five_remaining),self.environment('orca') as (c,accounts,adapter,_root,cfg):
+                trav=accounts.records[0]
+                trav.update(key='trav',label='Trav')
+                weekly=dict(trav,key='weekly',label='Weekly',orca_id='native-weekly')
+                five=dict(trav,key='five-hour',label='Five hour',orca_id='native-five')
+                accounts.records=[trav,weekly,five]
+                accounts.find=lambda key:next((r for r in accounts.records if r['key']==key),None)
+                accounts.quotas={
+                    'trav':accounts.quota(0,100),
+                    'weekly':dict(accounts.quota(None,100),five_remaining=None,weekly_only=True,
+                        fallback_only=True),
+                    'five-hour':dict(accounts.quota(five_remaining,100),fallback_only=False),
+                }
+                cfg['orca_account_priority']=['trav','weekly','five-hour']
+                adapter.rows[0].update(account_key='trav',status='failed',error_kind='quota')
+                c.cycle()
+                self.assertEqual(adapter.calls,[('rotate',['chat'],expected)])
+
     def test_orca_waits_at_zero_then_switches_to_sky_and_leaves_healthy_sky_running(self):
         with self.environment('orca') as (c,accounts,adapter,root,cfg):
             cfg.update(threshold=2,orca_account_priority=['only','sky'],included_resets=True)
