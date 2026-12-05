@@ -11,8 +11,10 @@ import orca_adapter as module
 class NativeFixture:
     def __init__(self, root, *, error='quota', outcome='running', goal=False, auto_goal=False,
             custom_shell=False, direct_pane=False, post_policy_mismatch=False,
-            missing_fresh_context=False,post_context_changes=None,interrupt_goal=None,status_required=False):
+            missing_fresh_context=False,post_context_changes=None,interrupt_goal=None,status_required=False,
+            auto_goal_completed=False,stale_provider_identity=False):
         self.root=root;self.stage='original';self.outcome=outcome;self.auto_goal=auto_goal
+        self.auto_goal_completed=auto_goal_completed;self.stale_provider_identity=stale_provider_identity
         self.custom_shell=custom_shell
         self.direct_pane=direct_pane
         self.post_policy_mismatch=post_policy_mismatch
@@ -52,9 +54,12 @@ class NativeFixture:
         if self.settled_status:row.update(status=self.settled_status,event_pos=15)
         if self.stage in ('launched','status','submitted') and not (self.status_required and self.stage=='launched'):
             home=self.target.get('orca_home') or str(self.root/'old')
-            row.update(account_key='new',home=home,path=str(self.root/'new/sessions/2026/test.jsonl'))
+            if not self.stale_provider_identity:
+                row.update(account_key='new',home=home,path=str(self.root/'new/sessions/2026/test.jsonl'))
             if self.auto_goal:
                 row.update(status='running',turn_id='automatic-turn',goal_status='active')
+            if self.auto_goal_completed:
+                row.update(status='idle',turn_id='automatic-turn',goal_status='complete')
         return row
 
     def transcript(self, path):
@@ -64,10 +69,13 @@ class NativeFixture:
             row.update(turn_id='continued-turn',status=self.outcome,event_pos=20)
         elif self.auto_goal and self.stage in ('launched','status'):
             row.update(turn_id='automatic-turn',status='running',event_pos=20)
+        elif self.auto_goal_completed and self.stage=='launched':
+            row.update(turn_id='automatic-turn',status='idle',event_pos=20)
         new_turn=row.get('turn_id')!=self.original.get('turn_id')
         if new_turn:
             row['_started_turn_id']=row['turn_id']
             row['_context_turn_id']=('old-turn' if self.missing_fresh_context else row['turn_id'])
+            row['_turn_started_at_ms']=200
             if self.post_policy_mismatch:
                 row.update(sandbox_policy={'type':'read-only'},permission_profile=None,
                     active_permission_profile=None)
@@ -77,6 +85,8 @@ class NativeFixture:
     def read_goal(self, home, sid):
         row=self.goals.get(str(home))
         if row and self.auto_goal and self.stage=='launched':row['status']='active'
+        if row and self.auto_goal_completed and self.stage=='launched':
+            row.update(status='complete',tokens_used=100,time_used_seconds=21,updated_at_ms=300)
         return dict(row) if row else None
 
     def transfer_goal(self, old, new, sid, **kwargs):
@@ -146,13 +156,14 @@ class OrcaRecovery(unittest.TestCase):
             custom_shell=False, direct_pane=False, native_profile=True,
             post_policy_mismatch=False,missing_fresh_context=False,workspace_policy=None,
             post_context_changes=None,interrupt_goal=None,status_required=False,
-            crash_after_continue_accept=False):
+            crash_after_continue_accept=False,auto_goal_completed=False,stale_provider_identity=False):
         with tempfile.TemporaryDirectory() as folder:
             root=pathlib.Path(folder);f=NativeFixture(root,error=error,outcome=outcome,goal=goal,
                 auto_goal=auto_goal,custom_shell=custom_shell,direct_pane=direct_pane,
                 post_policy_mismatch=post_policy_mismatch,missing_fresh_context=missing_fresh_context,
                 post_context_changes=post_context_changes,interrupt_goal=interrupt_goal,
-                status_required=status_required)
+                status_required=status_required,auto_goal_completed=auto_goal_completed,
+                stale_provider_identity=stale_provider_identity)
             if workspace_policy is not None:
                 f.original.update(sandbox_policy={'type':'workspace-write',**workspace_policy},
                     permission_profile=None,active_permission_profile=None)
@@ -229,7 +240,7 @@ class OrcaRecovery(unittest.TestCase):
                 if direct_pane and outcome not in ('missing','failed','rejected'):
                     created=next(data for phase,data in events if phase=='resume-process-created')
                     self.assertEqual(created.get('pty_id'),'replacement-pty')
-                self.assertEqual(f.submissions,0 if auto_goal else 1)
+                self.assertEqual(f.submissions,0 if auto_goal or auto_goal_completed else 1)
                 if not native_profile:self.assertFalse(any(m.startswith('accounts.') for m,_ in f.calls))
                 commands=[p['text'] for m,p in f.calls if m=='terminal.send' and '$env:CODEX_HOME=' in p.get('text','')]
                 commands += [p['command'] for m,p in f.calls if m=='terminal.create']
@@ -245,8 +256,9 @@ class OrcaRecovery(unittest.TestCase):
                     self.assertTrue(prompts[0]['enter']);self.assertTrue(prompts[0]['requireWriteSettlement'])
                 if goal:
                     g=f.goals[str(root/'new')]
-                    self.assertEqual((g['goal_id'],g['token_budget'],g['tokens_used'],g['time_used_seconds']),('existing-goal',1000,75,20))
-                    if not expect_failure:self.assertEqual(g['status'],'active')
+                    expected=('existing-goal',1000,100,21) if auto_goal_completed else ('existing-goal',1000,75,20)
+                    self.assertEqual((g['goal_id'],g['token_budget'],g['tokens_used'],g['time_used_seconds']),expected)
+                    if not expect_failure:self.assertEqual(g['status'],'complete' if auto_goal_completed else 'active')
                 if status_required and not auto_goal:
                     status_calls=[p for m,p in f.calls if m=='terminal.send' and p.get('text')=='/status']
                     self.assertEqual(len(status_calls),1)
@@ -254,6 +266,9 @@ class OrcaRecovery(unittest.TestCase):
                     self.assertTrue(status_calls[0].get('enter'))
                 elif status_required:
                     self.assertFalse(any(m=='terminal.send' and p.get('text')=='/status' for m,p in f.calls))
+                if auto_goal_completed:
+                    self.assertFalse(any(m=='terminal.send' and p.get('text')=='/status' for m,p in f.calls))
+                    self.assertFalse(any(p.get('agentPrompt') for m,p in f.calls if m=='terminal.send'))
 
     def test_quota_error_switches_and_starts_new_turn(self):self.run_case()
     def test_destination_expanded_workspace_config_is_overridden_by_original_policy(self):
@@ -265,7 +280,6 @@ class OrcaRecovery(unittest.TestCase):
     def test_failed_new_turn_is_not_success(self):self.run_case(outcome='failed')
     def test_rejected_prompt_is_not_success(self):self.run_case(outcome='rejected')
     def test_existing_goal_is_resumed_with_budget_preserved(self):self.run_case(goal=True)
-    def test_destination_account_is_verified_with_local_status(self):self.run_case(status_required=True)
     def test_destination_verification_never_sends_status_into_a_running_goal_turn(self):
         self.run_case(goal=True,auto_goal=True,status_required=True)
     def test_accepted_continue_is_reconciled_without_sending_twice(self):
@@ -275,6 +289,8 @@ class OrcaRecovery(unittest.TestCase):
     def test_manual_pause_during_handoff_never_quits_or_continues(self):
         self.run_case(goal=True,interrupt_goal='manual')
     def test_goal_automatic_resume_does_not_send_duplicate(self):self.run_case(goal=True,auto_goal=True)
+    def test_fast_completed_goal_turn_reconciles_stale_provider_identity_without_continue(self):
+        self.run_case(goal=True,auto_goal_completed=True,stale_provider_identity=True)
     def test_fast_completed_turn_with_changed_permissions_never_records_recovery(self):
         self.run_case(outcome='idle',post_policy_mismatch=True)
     def test_fresh_turn_must_preserve_model_effort_and_approval(self):

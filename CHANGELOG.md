@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.25
+
+- Reconcile fast Orca Goal resumes from the verified host account and destination login even when shared transcript discovery still points to the old profile.
+- Confirm fresh turns and preserve same-Goal completion when the Goal finishes before status refresh; never send a second continuation.
+
 ## 1.0.24
 
 - Keep Orca chat selection clickable when upgrading from the older Automatic panel.

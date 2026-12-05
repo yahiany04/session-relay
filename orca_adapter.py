@@ -35,6 +35,14 @@ def goal_owner_preserved(before, after):
             and after[k]>=before[k] for k in ('tokens_used','time_used_seconds')))
 
 
+def goal_completed_by_resumed_turn(before, after, turn):
+    if not goal_progress_preserved(before,after) or after.get('status')!='complete':return False
+    started=turn.get('_turn_started_at_ms')
+    updated=after.get('updated_at_ms')
+    if not isinstance(started,(int,float)) or not isinstance(updated,(int,float)) or updated<started:return False
+    return any(after.get(k,0)>before.get(k,0) for k in ('tokens_used','time_used_seconds'))
+
+
 def owned_goal_pause(expected, actual):
     return bool(expected and actual and actual.get('status')=='paused'
         and actual.get('updated_at_ms')==expected.get('updated_at_ms')
@@ -582,17 +590,24 @@ class OrcaAdapter:
         account_verification='provider-session'
         if (not verified or verified['terminal']!=handle or verified['incarnation']!=fresh['incarnation']
                 or verified['account_key']!=target['key'] or verified.get('cwd')!=original['cwd']):
-            observed=self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
-            observed_status=observed.get('status') or observed
-            observed_state=observed_status if isinstance(observed_status,str) else observed_status.get('state')
-            if observed_state in ('working','running'):
-                host_confirmed=bool(target.get('orca_id') and self.host_account_matches(target['orca_id']))
-                actual=identity(protected_json(target_home/'auth.json'))
-                same_login=bool(actual and actual['key']==target['key']==original.get('account_key'))
-                if not host_confirmed and not same_login:
-                    raise RuntimeError('The running destination account could not be confirmed without interrupting its turn')
+            host_confirmed=bool(target.get('orca_id') and self.host_account_matches(target['orca_id']))
+            actual=identity(protected_json(target_home/'auth.json'))
+            same_login=bool(actual and actual['key']==target['key']==original.get('account_key'))
+            if host_confirmed:
+                if not actual or actual.get('key')!=target['key']:
+                    raise RuntimeError('The selected Orca account does not match the destination login')
+                # This pane was relaunched with CODEX_HOME set to target_home.
+                # The shared transcript can still resolve to the old profile,
+                # and a fast Goal turn can finish before agentStatus refreshes.
                 account_verification='host-selection-and-launch-home'
+            elif same_login:
+                account_verification='same-login'
             else:
+                observed=self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
+                observed_status=observed.get('status') or observed
+                observed_state=observed_status if isinstance(observed_status,str) else observed_status.get('state')
+                if observed_state in ('working','running'):
+                    raise RuntimeError('The running destination account could not be confirmed without interrupting its turn')
                 # Shared Orca history can report the old home. Verify the exact
                 # pane with a local command only when it is not running a turn.
                 request_id=getattr(self,'_status_request_id',None) or str(uuid.uuid4())
@@ -684,11 +699,16 @@ class OrcaAdapter:
                 replacement=self.wait_for_resumed_context(original,destination,original_turn)
         current_goal=read_goal(target_home,sid)
         actual=identity(protected_json(target_home/'auth.json'))
-        if not actual or actual['key']!=target['key']:
+        if (not actual or actual['key']!=target['key']
+                or target.get('orca_id') and not self.host_account_matches(target['orca_id'])):
             raise RuntimeError('The destination account changed during continuation')
-        if not goal_progress_preserved(goal,current_goal) or goal and current_goal['status']!='active':
+        goal_active=current_goal and current_goal.get('status')=='active'
+        goal_completed=bool(goal and current_goal and goal_completed_by_resumed_turn(goal,current_goal,replacement))
+        if not goal_progress_preserved(goal,current_goal) or goal and not (goal_active or goal_completed):
             raise RuntimeError('The original Goal is no longer active after continuation')
-        journal('session-recovered', {'session':sid,'target':target['key'],'turn':replacement['turn_id']})
+        journal('session-recovered', {'session':sid,'target':target['key'],'turn':replacement['turn_id'],
+            'goal_id':current_goal.get('goal_id') if current_goal else None,
+            'goal_status':current_goal.get('status') if current_goal else None})
 
     def reconcile_handoff(self, operation, target, journal):
         phase=operation['phase']
