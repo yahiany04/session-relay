@@ -492,7 +492,8 @@ class Monitor(unittest.TestCase):
                 accounts=Accounts();c=controller.Controller(accounts,{'orca':Adapter(rows),'codex':Adapter([])})
                 try:
                     c.cycle();self.assertIn('active',accounts.calls)
-                    self.assertEqual(json.loads((root/'status.json').read_text())['messages']['orca'],'Monitoring 1 selected chat(s)')
+                    self.assertEqual(json.loads((root/'status.json').read_text())['messages']['orca'],
+                        'Monitoring 1 selected chat(s); 1 selected chat(s) need handoff recovery review')
                 finally:c.refresh_pool.shutdown(wait=True)
 
     def test_exit_prompt_ignores_blank_terminal_rows(self):

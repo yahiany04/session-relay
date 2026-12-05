@@ -16,7 +16,7 @@ Fresh installations start with both automation controls disabled. Closing the pa
 
 ## Recovery behavior
 
-- Orca checks for a usable destination at **0%** five-hour or weekly allowance or after a verified usage/login failure. An ordered `orca_account_priority` list limits automatic switching to those saved accounts. Orca uses the first usable account at the next handoff and lets a healthy turn finish on its current account. Codex Desktop uses its configured threshold, which defaults to **2%**.
+- Orca checks for a usable destination at **0%** five-hour or weekly allowance or after a verified usage/login failure. An ordered `orca_account_priority` list limits automatic switching to those saved accounts. Five-hour accounts take priority over weekly-only fallback accounts; when a chat is running on a weekly-only account and a five-hour account becomes usable, Orca safely hands the chat back without waiting for weekly exhaustion. Manual pauses and stops remain protected. Codex Desktop uses its configured threshold, which defaults to **2%**.
 - Preserve the original conversation ID, model, reasoning effort, permissions, and existing Goal identity, budget, and accounting.
 - Continue the existing active Goal, or send one continuation when there is no Goal. Recognize automatic Goal resumption to avoid a duplicate prompt.
 - If all accounts are depleted, keep the selected chats queued, wait for allowance to return, and verify it before recovery. The original account can be reused after its reset, including when it is the only saved account.

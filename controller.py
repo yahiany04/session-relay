@@ -10,7 +10,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.25'
+VERSION = '1.0.27'
 
 def config():
     try: return load_json(CONFIG)
@@ -40,6 +40,14 @@ def destination_needs_check(quota, threshold):
     # already checked by the server never causes a repeated probe every cycle.
     return now-checked>=ACCOUNT_REFRESH_SECONDS or any(isinstance(quota.get(field),(int,float)) and
         checked<quota[field]<=now for field in ('reset_at','weekly_reset_at'))
+
+def has_five_hour_destination(accounts, app, outgoing, threshold, preferred_keys=()):
+    preferred=set(preferred_keys) if app=='orca' and preferred_keys else None
+    return any(r['key']!=outgoing and (app!='orca' or r.get('orca_id') and
+            (preferred is None or r['key'] in preferred)) and
+        not weekly_fallback(accounts.quotas.get(r['key'],{})) and
+        destination_needs_check(accounts.quotas.get(r['key'],{}),threshold)
+        for r in accounts.records)
 
 def allowance_reset_since(before, quota):
     before = before if isinstance(before,dict) else {}
@@ -1207,6 +1215,8 @@ class Controller:
                                 operation['state']='needs-attention'
                                 self.attention[app]=str(exc)[:180]
                                 self.save_journal()
+                    elif current_source is None:
+                        messages[app]='A selected chat is not attached in Orca; handoff recovery needs review'
                     else:
                         orca_waiting=True
                 if orca_waiting:
@@ -1355,10 +1365,8 @@ class Controller:
                 receipt=getattr(adapter,'recovery_receipts',{}).get(session['id'])
                 if eligible or pending or (receipt==(session.get('turn_id'),session.get('_settings_fingerprint')) and session['status']=='interrupted'):
                     groups.setdefault(key, []).append(session)
-                elif app!='orca' and can_return_from_weekly(session, quota) and any(
-                    r['key'] != key and (app != 'orca' or r.get('orca_id')) and
-                    destination_needs_check(self.accounts.quotas.get(r['key'], {}), threshold) and
-                    not weekly_fallback(self.accounts.quotas.get(r['key'],{})) for r in self.accounts.records):
+                elif can_return_from_weekly(session, quota) and has_five_hour_destination(
+                        self.accounts,app,key,app_threshold,orca_priority):
                     groups.setdefault(key, []).append(session)
                     return_groups.add(key)
             messages[app] = f'Monitoring {len(sessions)} selected chat(s)'
@@ -1496,6 +1504,16 @@ class Controller:
                 self.adapters.get('codex'),threshold,blocked,available,self.recovery_attempts):
             self.note('Codex: continued a stopped selected chat; monitoring without requiring a Goal.')
             messages['codex']='Continued selected chat; monitoring'
+        for app in self.adapters:
+            if app!='orca':continue
+            selected=set(config().get(app,{}).get('sessions',[]))
+            needs_review={sid for op in self.unresolved if op.get('app')==app
+                for sid in op.get('sessions',[]) if sid in selected and sid not in op.get('recovered_sessions',[])}
+            if needs_review:
+                message=messages.get(app,'')
+                if 'handoff recovery review' not in message.lower():
+                    suffix=f'{len(needs_review)} selected chat(s) need handoff recovery review'
+                    messages[app]=(message+'; ' if message else '')+suffix
         self.publish(discovered, messages)
         self.stage='waiting for next check'
         self.cycle_completed=time.time()

@@ -54,11 +54,22 @@ def _attach_console() -> bool:
         return False
 
 
-def _report(message: str, *, title: str = "Session Relay") -> None:
+def _report(
+    message: str,
+    *,
+    title: str = "Session Relay",
+    dialog_on_failure: bool = True,
+) -> None:
     if sys.stdout is not None:
-        print(message, flush=True)
-        return
-    if os.name == "nt":
+        try:
+            print(message, flush=True)
+            return
+        except (OSError, ValueError):
+            # Windowed PyInstaller processes can inherit a non-None stdout
+            # object backed by an invalid Windows handle. Treat that like an
+            # unavailable console instead of letting --version crash the app.
+            pass
+    if os.name == "nt" and dialog_on_failure:
         try:
             import ctypes
 
@@ -205,7 +216,9 @@ def main(arguments: list[str] | None = None) -> int:
     if arguments == ["--version"]:
         from controller import VERSION
 
-        _report(VERSION)
+        # Version probes are headless (installer, monitor, and build checks).
+        # An unavailable stdout must not turn them into a modal dialog.
+        _report(VERSION, dialog_on_failure=False)
         return 0
     if arguments == ["--smoke-test"]:
         status, message = smoke_test()

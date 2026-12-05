@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.27
+
+- Keep headless version probes from crashing when a windowed Windows process inherits an invalid stdout handle.
+- Report unattached legacy handoffs as needing recovery review instead of falsely waiting for a quota reset when no source pane is available.
+
+## 1.0.26
+
+- Return Orca chats from weekly-only accounts to a usable five-hour account as soon as one is available, using the configured account order and preserving manual pauses.
+
 ## 1.0.25
 
 - Reconcile fast Orca Goal resumes from the verified host account and destination login even when shared transcript discovery still points to the old profile.

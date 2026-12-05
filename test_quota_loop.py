@@ -161,6 +161,62 @@ class QuotaLoop(unittest.TestCase):
                 c.cycle()
                 self.assertEqual(adapter.calls,[('rotate',['chat'],expected)])
 
+    def test_orca_returns_from_weekly_only_to_available_five_hour_account(self):
+        with self.environment('orca') as (c,accounts,adapter,_root,cfg):
+            weekly=accounts.records[0]
+            weekly.update(key='weekly',label='Weekly',orca_id='native-weekly')
+            five=dict(weekly,key='five-hour',label='Five hour',orca_id='native-five')
+            accounts.records=[weekly,five]
+            accounts.find=lambda key:next((r for r in accounts.records if r['key']==key),None)
+            accounts.quotas={
+                'weekly':dict(accounts.quota(None,100),five_remaining=None,weekly_only=True,
+                    fallback_only=True),
+                # A small positive five-hour balance is usable for Orca and
+                # should trigger the return without waiting for the weekly cap.
+                'five-hour':accounts.quota(1,100),
+            }
+            cfg.update(threshold=2,orca_account_priority=['weekly','five-hour'])
+            chat=adapter.rows[0]
+            chat.update(account_key='weekly',status='running',error_kind=None,
+                goal_status='active',waiting=False)
+
+            c.cycle()
+
+            self.assertEqual(adapter.calls,[('rotate',['chat'],'five-hour')])
+            self.assertEqual(chat['id'],'chat')
+            self.assertEqual(chat['account_key'],'five-hour')
+            c.cycle()
+            self.assertEqual(len(adapter.calls),1)
+
+    def test_orca_detached_legacy_handoff_reports_review_not_allowance_wait(self):
+        with self.environment('orca') as (c,accounts,adapter,root,cfg):
+            weekly=dict(accounts.records[0],key='weekly',orca_id='native-weekly',label='Weekly')
+            five=dict(accounts.records[0],key='five-hour',orca_id='native-five',label='Five hour')
+            accounts.records.extend([weekly,five])
+            accounts.find=lambda key:next((r for r in accounts.records if r['key']==key),None)
+            accounts.quotas.update(
+                only=accounts.quota(80,100),
+                weekly=dict(accounts.quota(None,100),five_remaining=None,weekly_remaining=0,
+                    weekly_only=True,fallback_only=True),
+                **{'five-hour':accounts.quota(100,100)},
+            )
+            adapter.rows[0].update(status='running',error_kind=None,goal_status='active')
+            cfg['orca']['sessions']=['chat','detached']
+            cfg['orca_account_priority']=['only','five-hour','weekly']
+            operation={'id':'legacy','state':'needs-attention','app':'orca',
+                'sessions':['detached'],'outgoing':'only','target':'weekly','phase':'quit-codex',
+                'orca_recovery_context':{'detached':{'status':'running','title':'old chat'}}}
+            c.unresolved.append(operation)
+            c.attention['orca']='A handoff was interrupted.'
+            adapter.reconcile_handoff=lambda *_args,**_kwargs:False
+
+            c.cycle()
+
+            message=json.loads((root/'status.json').read_text())['messages']['orca']
+            self.assertIn('handoff recovery review',message)
+            self.assertNotIn('Waiting for allowance reset',message)
+            self.assertEqual(adapter.calls,[])
+
     def test_orca_waits_at_zero_then_switches_to_sky_and_leaves_healthy_sky_running(self):
         with self.environment('orca') as (c,accounts,adapter,root,cfg):
             cfg.update(threshold=2,orca_account_priority=['only','sky'],included_resets=True)

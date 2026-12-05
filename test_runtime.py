@@ -15,6 +15,18 @@ import watchdog
 
 
 class RuntimeCommands(unittest.TestCase):
+    def test_version_report_ignores_invalid_windowed_stdout(self):
+        class InvalidStdout:
+            def write(self, _message):
+                raise OSError(22, "Invalid argument")
+
+            def flush(self):
+                raise OSError(22, "Invalid argument")
+
+        with patch.object(session_relay.sys, "stdout", InvalidStdout()), \
+                patch("session_relay.os.name", "nt"):
+            session_relay._report("1.0.27", dialog_on_failure=False)
+
     def test_source_commands_use_absolute_module_paths_and_pythonw(self):
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)

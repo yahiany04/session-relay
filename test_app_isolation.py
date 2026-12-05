@@ -63,7 +63,7 @@ class Isolation(unittest.TestCase):
         q=dict(BAD,updated_at=now,reset_at=now-10)
         self.assertFalse(controller.destination_needs_check(q,2))
 
-    def test_orca_does_not_interrupt_healthy_weekly_work_to_return_to_five_hour(self):
+    def test_orca_returns_healthy_weekly_work_when_five_hour_becomes_available(self):
         class Adapter:
             recovery_receipts={}
             def __init__(self,rows):self.rows=rows;self.switches=[]
@@ -85,7 +85,8 @@ class Isolation(unittest.TestCase):
                     c=controller.Controller(m,{'orca':orca,'codex':desktop});c.refresh_started=time.time()
                     try:
                         before=json.dumps(rows,sort_keys=True);c.cycle()
-                        self.assertEqual(orca.switches,[])
+                        self.assertEqual(orca.switches,
+                            [(['working'],'separate')] if recovered else [])
                         self.assertEqual(desktop.switches,[]);reset.assert_not_called()
                         self.assertEqual(before,json.dumps(rows,sort_keys=True))
                     finally:c.refresh_pool.shutdown(wait=True)
