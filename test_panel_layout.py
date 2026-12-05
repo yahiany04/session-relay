@@ -122,6 +122,19 @@ class PanelLayout(unittest.TestCase):
         finally:
             self.close_panel(panel)
 
+    def test_orca_monitor_checkbox_toggles_from_a_mouse_click(self):
+        panel=self.panel()
+        try:
+            panel.root.update()
+            table=panel.trees['orca']
+            self.assertTrue(table.exists('orca-chat'))
+            x,y,width,height=table.bbox('orca-chat','monitor')
+            table.event_generate('<Button-1>',x=x+width//2,y=y+height//2)
+            table.event_generate('<ButtonRelease-1>',x=x+width//2,y=y+height//2)
+            panel.root.update()
+            self.assertEqual(load_json(self.config_path)['orca']['sessions'],[])
+        finally:self.close_panel(panel)
+
     def test_one_minute_interval_and_detached_selection_remain_visible(self):
         panel=self.panel()
         try:
