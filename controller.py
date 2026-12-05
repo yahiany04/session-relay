@@ -10,7 +10,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.29'
+VERSION = '1.0.30'
 
 def config():
     try: return load_json(CONFIG)
@@ -162,7 +162,8 @@ def orca_continuation_failed(operation, sessions):
                  'model_provider','approval_policy','sandbox_policy')):return False
     row=next((s for s in sessions if s['id']==sid),None)
     before=operation.get('orca_recovery_context',{}).get(sid)
-    if (not row or not before or row.get('status')!='failed' or not recovery_error(row.get('error_kind'))
+    if (not row or not before or row.get('status')!='failed' or row.get('_screen_quota')
+            or not recovery_error(row.get('error_kind'))
             or not row.get('turn_id') or row['turn_id']==metadata.get('turn')
             or row.get('account_key')!=operation.get('target') or not row.get('connected')
             or row.get('terminal')!=metadata.get('terminal') or row.get('incarnation')!=metadata.get('incarnation')

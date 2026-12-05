@@ -12,7 +12,7 @@ class NativeFixture:
     def __init__(self, root, *, error='quota', outcome='running', goal=False, auto_goal=False,
             custom_shell=False, direct_pane=False, post_policy_mismatch=False,
             missing_fresh_context=False,post_context_changes=None,interrupt_goal=None,status_required=False,
-            auto_goal_completed=False,stale_provider_identity=False):
+            auto_goal_completed=False,stale_provider_identity=False,goal_menu=None):
         self.root=root;self.stage='original';self.outcome=outcome;self.auto_goal=auto_goal
         self.auto_goal_completed=auto_goal_completed;self.stale_provider_identity=stale_provider_identity
         self.custom_shell=custom_shell
@@ -25,6 +25,8 @@ class NativeFixture:
         self.status_required=status_required
         self.settled_status=None
         self.request_results={};self.accepted_prompt_ids=[]
+        self.goal_menu=goal_menu
+        self.menu_confirms=0
         self.source=root/'old/sessions/2026/test.jsonl';self.source.parent.mkdir(parents=True)
         self.source.write_text('{"type":"session_meta","payload":{"id":"chat"}}\n')
         self.target={'key':'new','orca_id':'native-new','orca_home':str(root/'new')}
@@ -39,7 +41,7 @@ class NativeFixture:
             'worktree':'work','tab_id':'tab','leaf_id':'leaf'}
         self.goals={}
         if goal:
-            g={'goal_id':'existing-goal','status':'usage_limited','token_budget':1000,'tokens_used':75,
+            g={'goal_id':'existing-goal','objective':'Continue the existing task','status':'usage_limited','token_budget':1000,'tokens_used':75,
                 'time_used_seconds':20,'created_at_ms':1,'updated_at_ms':2}
             self.goals[str(root/'old')]=g
             self.original['_goal']=dict(g)
@@ -124,6 +126,13 @@ class NativeFixture:
             if self.stage=='quit':tail=['Token usage: total=123','To continue this session, run codex resume','chat']+([] if self.direct_pane else ['repo ❯' if self.custom_shell else 'PS C:\\test>'])
             elif self.stage=='status':tail=['Session: chat','Account: new-label (Plus)','Ask Codex']
             elif self.auto_goal and self.stage=='launched':tail=['Working']
+            elif self.stage=='goal-menu':
+                objective=['Continue the existing','task'] if self.goal_menu!='wrong-goal' else ['Different task']
+                selected=self.goal_menu!='leave-paused'
+                tail=['Resume paused goal?','Goal: '+objective[0],*objective[1:],'',
+                    ('› ' if selected else '  ')+'1. Resume goal  Mark it active and continue when idle',
+                    ('  ' if selected else '› ')+'2. Leave paused  Keep it paused; use /goal resume later','',
+                    'enter select · esc back']
             else:tail=['\u203a Ask Codex']
             return {'terminal':{'source':'screen','tail':tail}}
         if method=='terminal.send':
@@ -139,10 +148,20 @@ class NativeFixture:
                 self.stage='submitted'
                 if params.get('text')=='/goal resume':
                     home=self.target.get('orca_home') or str(self.root/'old')
-                    self.goals[home]['status']='active'
+                    if self.goal_menu:
+                        self.stage='goal-menu'
+                        if self.goal_menu=='manual-pause':
+                            self.goals[home].update(status='paused',updated_at_ms=99)
+                    else:
+                        self.goals[home]['status']='active'
             elif 'text' in params:self.pending=params['text']
             elif params.get('enter'):
-                if self.pending=='/quit':self.stage='quit'
+                if self.stage=='goal-menu':
+                    self.menu_confirms+=1
+                    home=self.target.get('orca_home') or str(self.root/'old')
+                    self.goals[home]['status']='active'
+                    self.stage='submitted'
+                elif self.pending=='/quit':self.stage='quit'
                 elif self.pending=='/status':self.stage='status'
                 elif '$env:CODEX_HOME=' in self.pending:self.stage='launched'
             result={'send':{'accepted':True}}
@@ -156,14 +175,15 @@ class OrcaRecovery(unittest.TestCase):
             custom_shell=False, direct_pane=False, native_profile=True,
             post_policy_mismatch=False,missing_fresh_context=False,workspace_policy=None,
             post_context_changes=None,interrupt_goal=None,status_required=False,
-            crash_after_continue_accept=False,auto_goal_completed=False,stale_provider_identity=False):
+            crash_after_continue_accept=False,auto_goal_completed=False,stale_provider_identity=False,
+            goal_menu=None,crash_after_menu_enter=False):
         with tempfile.TemporaryDirectory() as folder:
             root=pathlib.Path(folder);f=NativeFixture(root,error=error,outcome=outcome,goal=goal,
                 auto_goal=auto_goal,custom_shell=custom_shell,direct_pane=direct_pane,
                 post_policy_mismatch=post_policy_mismatch,missing_fresh_context=missing_fresh_context,
                 post_context_changes=post_context_changes,interrupt_goal=interrupt_goal,
                 status_required=status_required,auto_goal_completed=auto_goal_completed,
-                stale_provider_identity=stale_provider_identity)
+                stale_provider_identity=stale_provider_identity,goal_menu=goal_menu)
             if workspace_policy is not None:
                 f.original.update(sandbox_policy={'type':'workspace-write',**workspace_policy},
                     permission_profile=None,active_permission_profile=None)
@@ -184,6 +204,15 @@ class OrcaRecovery(unittest.TestCase):
                 a=module.OrcaAdapter(object(),f);a.get=f.get;phases=[];events=[]
                 operation={}
                 crash=[crash_after_continue_accept]
+                if crash_after_menu_enter:
+                    native_call=f.call
+                    def lose_menu_ack(method,params=None,**kwargs):
+                        was_goal_menu=f.stage=='goal-menu'
+                        result=native_call(method,params,**kwargs)
+                        if was_goal_menu and method=='terminal.send' and params.get('enter'):
+                            raise module.RpcError('uncertain','Lost confirmation acknowledgement')
+                        return result
+                    f.call=lose_menu_ack
                 def journal(phase,data):
                     if phase=='continuation-accepted' and crash[0]:
                         crash[0]=False
@@ -201,7 +230,8 @@ class OrcaRecovery(unittest.TestCase):
                 target=dict(f.target,label='new-label')
                 expect_failure=(outcome in ('missing','failed','rejected') or post_policy_mismatch
                     or missing_fresh_context or post_context_changes or interrupt_goal=='manual'
-                    or crash_after_continue_accept)
+                    or crash_after_continue_accept or crash_after_menu_enter
+                    or goal_menu in ('wrong-goal','leave-paused','manual-pause'))
                 if interrupt_goal:
                     with self.assertRaises(module.OrcaHandoffPending):a.rotate(['chat'],target,journal)
                     self.assertEqual(f.read_goal(f.original['home'],'chat')['status'],'active')
@@ -227,6 +257,11 @@ class OrcaRecovery(unittest.TestCase):
                         with self.assertRaises(RuntimeError):a.reconcile_handoff(operation,target,journal)
                         self.assertEqual(f.submissions,1)
                         self.assertEqual(len(set(f.accepted_prompt_ids)),1)
+                    if crash_after_menu_enter:
+                        self.assertEqual(operation['phase'],'continuation-accepted')
+                        self.assertTrue(operation['metadata']['goal_confirmation_intent'])
+                        stack.enter_context(patch.object(module.time,'monotonic',lambda:next(clock)/10))
+                        self.assertTrue(a.reconcile_handoff(operation,target,journal))
                 else:
                     self.assertEqual(a.rotate(['chat'],target,journal),['chat'])
                     self.assertIn('session-recovered',phases)
@@ -241,6 +276,7 @@ class OrcaRecovery(unittest.TestCase):
                     created=next(data for phase,data in events if phase=='resume-process-created')
                     self.assertEqual(created.get('pty_id'),'replacement-pty')
                 self.assertEqual(f.submissions,0 if auto_goal or auto_goal_completed else 1)
+                self.assertEqual(f.menu_confirms,int(goal_menu=='resume'))
                 if not native_profile:self.assertFalse(any(m.startswith('accounts.') for m,_ in f.calls))
                 commands=[p['text'] for m,p in f.calls if m=='terminal.send' and '$env:CODEX_HOME=' in p.get('text','')]
                 commands += [p['command'] for m,p in f.calls if m=='terminal.create']
@@ -280,6 +316,27 @@ class OrcaRecovery(unittest.TestCase):
     def test_failed_new_turn_is_not_success(self):self.run_case(outcome='failed')
     def test_rejected_prompt_is_not_success(self):self.run_case(outcome='rejected')
     def test_existing_goal_is_resumed_with_budget_preserved(self):self.run_case(goal=True)
+    def test_goal_resume_menu_is_confirmed_in_the_verified_pane(self):
+        self.run_case(goal=True,goal_menu='resume')
+    def test_ambiguous_menu_enter_is_reconciled_without_pressing_twice(self):
+        self.run_case(goal=True,goal_menu='resume',crash_after_menu_enter=True)
+    def test_resume_menu_preserves_other_goals_manual_pauses_and_leave_paused(self):
+        for menu in ('wrong-goal','leave-paused','manual-pause'):
+            with self.subTest(menu=menu):
+                self.run_case(goal=True,goal_menu=menu)
+    def test_stale_quota_banner_does_not_override_verified_running_turn(self):
+        row={'status':'running','turn_id':'new','_context_turn_id':'new','_started_turn_id':'new',
+            '_turn_started_at_ms':2000}
+        screen={'source':'screen','tail':["You've hit your usage limit",'• Working (5s • esc to interrupt)']}
+        module.screen_quota(row,screen,verified_at=1)
+        self.assertEqual(row['status'],'running')
+        self.assertNotIn('_screen_quota',row)
+        module.screen_quota(row,dict(screen,tail=[screen['tail'][0],'› Ask Codex to do anything']),verified_at=1)
+        self.assertEqual(row['status'],'failed')
+        self.assertTrue(row['_screen_quota'])
+        native=dict(row,_screen_quota=False)
+        module.screen_quota(native,screen,verified_at=1)
+        self.assertFalse(native['_screen_quota'])
     def test_destination_verification_never_sends_status_into_a_running_goal_turn(self):
         self.run_case(goal=True,auto_goal=True,status_required=True)
     def test_accepted_continue_is_reconciled_without_sending_twice(self):

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.30
+
+- Confirm the native Resume Goal menu after a verified Orca handoff, with a saved action record to prevent pressing Enter twice after a restart. Chats without a Goal still receive one Continue.
+- Keep a prior account's quota banner from being mistaken for a verified failure of a newly resumed turn.
+
 ## 1.0.29
 
 - Use Orca account priorities as preferences and discover newly saved accounts automatically. Prefer usable five-hour accounts over weekly fallback and keep weekly work running when no five-hour account is ready.

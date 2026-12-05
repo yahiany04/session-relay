@@ -616,7 +616,7 @@ class QuotaLoop(unittest.TestCase):
             turn_id='new',_context_turn_id='new',connected=True,terminal='pane',incarnation='inc')
         self.assertTrue(controller.orca_continuation_failed(op,[row]))
         self.assertFalse(controller.orca_continuation_failed(dict(op,phase='send-continuation'),[row]))
-        for changes in ({'status':'interrupted'},{'waiting':True},{'turn_id':'old'},
+        for changes in ({'status':'interrupted'},{'waiting':True},{'turn_id':'old'},{'_screen_quota':True},
                 {'model':'other'},{'account_key':'other'},{'incarnation':'other'},
                 {'_context_turn_id':None},{'_context_turn_id':'old'},
                 {'approval_policy':'on-request'},{'sandbox_policy':{'type':'read-only'}}):

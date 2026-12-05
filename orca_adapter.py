@@ -52,9 +52,20 @@ def exited_pane(wait, terminal):
     return (isinstance(wait,dict) and wait.get('handle')==terminal and wait.get('condition')=='exit'
         and wait.get('satisfied') is True and wait.get('status')=='exited')
 
-def screen_quota(info, screen):
+def screen_quota(info, screen, *, verified_at=None):
+    if info.get('status')=='failed' and recovery_error(info.get('error_kind')):
+        return
     text='\n'.join(screen.get('tail',[])).lower()
     matches=list(re.finditer(r"you(?:'|\u2019)?ve hit your usage limit|you have hit your usage limit|usage limit reached",text))
+    started=info.get('_turn_started_at_ms')
+    turn=info.get('turn_id')
+    if (info.get('status')=='running' and turn and info.get('_started_turn_id')==turn
+            and info.get('_context_turn_id')==turn and isinstance(verified_at,(int,float))
+            and isinstance(started,(int,float)) and started>=verified_at*1000
+            and not idle_tui(screen)):
+        # The replacement pane can still display the old login's quota banner
+        # underneath an active native turn.
+        return
     if (screen.get('source')=='screen' and info.get('status')!='interrupted' and info.get('turn_id')
             and matches and matches[-1].start()>text.rfind('worked for ')):
         info.update(status='failed',error_kind='quota',_screen_quota=True)
@@ -68,6 +79,17 @@ def idle_tui(screen):
 def quota_reminder(screen):
     text='\n'.join(screen.get('tail',[]))
     return all(marker in text for marker in ('Approaching rate limits','Keep current model','esc back'))
+
+
+def selected_goal_resume_menu(screen, objective):
+    if screen.get('source')!='screen' or screen.get('draft') or not isinstance(objective,str):
+        return False
+    text='\n'.join(screen.get('tail',[]))
+    menu=re.search(r'^\s*Resume paused goal\?\s*\n\s*Goal:\s*(.*?)\n'
+        r'\s*[>›❯]\s*1\.\s+Resume goal\s+Mark it active and continue when idle\s*\n'
+        r'\s*2\.\s+Leave paused[^\n]*\n\s*enter select\s*[·•]\s*esc back',
+        text,re.MULTILINE|re.DOTALL|re.IGNORECASE)
+    return bool(menu and objective.split() and menu.group(1).split()==objective.split())
 
 def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=None):
     text = '\n'.join(screen.get('tail', []))
@@ -184,6 +206,7 @@ class OrcaAdapter:
                     _goal=goal)
                 found.append(info)
                 binding = self.bindings.get(info['id'])
+                verified_at=None
                 if binding and binding.get('terminal') == info['terminal'] and binding.get('incarnation') == info['incarnation']:
                     current_identity = identity(protected_json(pathlib.Path(binding['home']) / 'auth.json'))
                     actual = read_transcript(binding['path'])
@@ -203,6 +226,7 @@ class OrcaAdapter:
                         bound_goal = read_goal(binding['home'], info['id'])
                         info['goal_status'] = bound_goal.get('status') if bound_goal else None
                         info['_goal'] = bound_goal
+                        verified_at=binding.get('verified_at')
                     elif info['account_key'] != binding['key']:
                         if time.time()-binding.get('verified_at',0)<60:
                             info.update(status='unknown',reserved_keys=[info['account_key'],binding['key']])
@@ -210,7 +234,7 @@ class OrcaAdapter:
                 # Resolve the managed transcript before applying supplemental
                 # screen evidence; its binding must not erase a limit banner.
                 # Recovery still requires a freshly depleted allowance.
-                screen_quota(info,screen)
+                screen_quota(info,screen,verified_at=verified_at)
         # A resumed idle TUI may not publish a provider hook until its next turn.
         # Retain only a binding attested by local /status in this exact pane.
         known = {s['id'] for s in found}
@@ -228,7 +252,7 @@ class OrcaAdapter:
                     'expectedIncarnationId':binding['incarnation'],'screen':True,'limit':3500})['terminal']
                 text='\n'.join(screen.get('tail',[]))
                 goal=read_goal(home,sid)
-                screen_quota(info,screen)
+                screen_quota(info,screen,verified_at=binding.get('verified_at'))
                 ready=(terminal.get('connected') and screen.get('source')=='screen'
                     and 'conversation is open in another app' not in text.lower()
                     and (info.get('_screen_quota') or any(marker in text for marker in ('Ask Codex','Working'))))
@@ -253,7 +277,6 @@ class OrcaAdapter:
                     pty_id=terminal.get('ptyId'),terminal=terminal['handle'],incarnation=binding['incarnation'],
                     connected=bool(terminal.get('connected')),supported=True,agent_state=state,
                     _goal=goal)
-                screen_quota(info,screen)
                 found.append(info)
             except (OSError,ValueError):continue
         return found
@@ -322,7 +345,7 @@ class OrcaAdapter:
             'target':target['key'],'operation':operation})
         return dict(fresh,terminal=created['handle'],incarnation=created['incarnationId'],pty_id=created.get('ptyId'))
 
-    def wait_for_resumed_context(self, original, destination, previous_turn, timeout=30):
+    def wait_for_resumed_context(self, original, destination, previous_turn, timeout=30, on_old_turn=None):
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
             current=read_transcript(destination)
@@ -341,6 +364,8 @@ class OrcaAdapter:
                 if not permission_policy_equal(original,current):
                     raise RuntimeError('The resumed turn changed its original permission policy')
                 return current
+            if on_old_turn and turn==previous_turn:
+                on_old_turn(current)
             time.sleep(.5)
         raise RuntimeError('The resumed turn has no fresh permission context')
 
@@ -646,6 +671,45 @@ class OrcaAdapter:
             'status_verified':account_verification=='local-status','account_verification':account_verification}
         atomic_json(LOCALDATA / 'orca-bindings.json', self.bindings)
 
+    def confirm_goal_menu(self, target, destination, goal, receipt, journal, current):
+        if (not goal or goal.get('status') not in ('paused','usage_limited')
+                or receipt.get('goal_confirmation_intent') or not isinstance(receipt.get('event_pos'),int)
+                or current.get('event_pos')!=receipt['event_pos']
+                or current.get('status')=='running'):
+            return
+        sid=receipt['session']
+        handle=receipt['terminal']
+        incarnation=receipt['incarnation']
+        binding=self.bindings.get(sid,{})
+        if (binding.get('key')!=target['key'] or binding.get('path')!=str(destination)
+                or binding.get('terminal')!=handle or binding.get('incarnation')!=incarnation):
+            return
+        screen_args={'terminal':handle,'expectedIncarnationId':incarnation,'screen':True,'limit':8000}
+        screen=self.rpc.call('terminal.read',screen_args)['terminal']
+        if not selected_goal_resume_menu(screen,goal.get('objective')):
+            return
+        home=target['orca_home']
+        actual=identity(protected_json(pathlib.Path(home)/'auth.json'))
+        if (not actual or actual.get('key')!=target['key']
+                or target.get('orca_id') and not self.host_account_matches(target['orca_id'])
+                or read_goal(home,sid)!=goal):
+            return
+        latest=read_transcript(destination)
+        if ((latest.get('id'),latest.get('turn_id'),latest.get('event_pos'))
+                !=(sid,receipt['turn'],receipt['event_pos'])):
+            return
+        screen=self.rpc.call('terminal.read',screen_args)['terminal']
+        if not selected_goal_resume_menu(screen,goal.get('objective')):
+            return
+        # Persist before sending Enter. A crash or ambiguous write must never
+        # replay a key that might now land in the main prompt.
+        receipt['goal_confirmation_intent']=True
+        journal('continuation-accepted',receipt)
+        result=self.rpc.call('terminal.send',{'terminal':handle,'expectedIncarnationId':incarnation,
+            'enter':True,'requireWriteSettlement':True,'client':{'id':'session-relay','type':'desktop'}})
+        if not write_accepted(result):
+            raise RuntimeError('Orca could not confirm delivery of the Goal menu selection')
+
     def continue_destination(self, original, fresh, target, destination, stop, goal, journal):
         sid=original['id']
         target_home=pathlib.Path(target['orca_home'])
@@ -675,16 +739,14 @@ class OrcaAdapter:
             elif latest.get('event_pos') != replacement.get('event_pos'):
                 raise RuntimeError('The resumed turn changed before continuation')
             else:
-                if goal and (goal.get('status')=='paused'
-                        and not owned_goal_pause(goal,read_goal(target_home,sid))
-                        or goal.get('status') not in ('paused','usage_limited')
-                        and not goal_owner_preserved(goal,read_goal(target_home,sid))):
+                if goal and read_goal(target_home,sid)!=goal:
                     raise RuntimeError('The destination Goal pause is no longer owned by the relay')
                 # The launch arguments explicitly reconstruct the verified
                 # legacy policy; the old copied context is not proof of a
                 # new turn's permissions.
                 receipt={'session':sid,'terminal':handle,'incarnation':fresh['incarnation'],
-                    'turn':replacement.get('turn_id'),'goal':bool(goal),'request_id':str(uuid.uuid4())}
+                    'turn':replacement.get('turn_id'),'goal':bool(goal),'request_id':str(uuid.uuid4()),
+                    'event_pos':replacement.get('event_pos')}
                 supplied=getattr(self,'_continuation_receipt',None)
                 if supplied and supplied.get('session')==sid and supplied.get('turn')==receipt['turn']:
                     receipt=supplied
@@ -696,7 +758,15 @@ class OrcaAdapter:
                     envelope={'orchestrationRequestId': receipt['request_id']})
                 if not write_accepted(result): raise RuntimeError('Orca did not confirm the continuation')
                 journal('continuation-accepted',receipt)
-                replacement=self.wait_for_resumed_context(original,destination,original_turn)
+                def confirm(current):
+                    self.confirm_goal_menu(target,destination,goal,receipt,journal,current)
+
+                replacement=self.wait_for_resumed_context(original,destination,original_turn,
+                    on_old_turn=confirm if goal else None)
+        self.record_recovered_turn(sid,target,goal,replacement,journal)
+
+    def record_recovered_turn(self, sid, target, goal, replacement, journal):
+        target_home=pathlib.Path(target['orca_home'])
         current_goal=read_goal(target_home,sid)
         actual=identity(protected_json(target_home/'auth.json'))
         if (not actual or actual['key']!=target['key']
@@ -805,13 +875,14 @@ class OrcaAdapter:
                 current=read_transcript(destination)
                 old_turn=stop.get('turn')
                 turn=current.get('turn_id')
+                if turn and turn==old_turn:
+                    self.confirm_goal_menu(target,destination,goal,
+                        operation['metadata'],journal,current)
+                    return False
                 if (not turn or turn==old_turn or current.get('_context_turn_id')!=turn
                         or current.get('_started_turn_id')!=turn):return False
                 replacement=self.wait_for_resumed_context(original,destination,old_turn,timeout=1)
-                current_goal=read_goal(target['orca_home'],sid)
-                if (not goal_progress_preserved(goal,current_goal) or goal and current_goal.get('status')!='active'):
-                    raise RuntimeError('The original Goal is no longer active after continuation')
-                journal('session-recovered',{'session':sid,'target':target['key'],'turn':replacement['turn_id']})
+                self.record_recovered_turn(sid,target,goal,replacement,journal)
                 return True
             if phase=='send-continuation':
                 self._continuation_receipt=operation.get('metadata',{})
