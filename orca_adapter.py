@@ -112,7 +112,7 @@ def selected_goal_resume_menu(screen, objective):
             return True
     return False
 
-def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=None):
+def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=None, *, agent_running=None):
     text = '\n'.join(screen.get('tail', []))
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     identifier = r'\s*'.join(re.escape(c) for c in sid)
@@ -121,7 +121,12 @@ def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=N
     if screen.get('source') != 'screen' or not exit_hint or not lines:return False
     prompt_proof = bool(re.fullmatch(r'PS .+>\s*', lines[-1])) and not screen.get('draft')
     if process is None:return prompt_proof
-    if process.get('childProcessEvidence')=='children':return False
+    foreground=process.get('foregroundProcess')
+    name=foreground.strip().strip('"\'').replace('\\','/').rsplit('/',1)[-1].lower() if isinstance(foreground,str) else ''
+    shell_foreground=name in ('powershell','powershell.exe','pwsh','pwsh.exe')
+    if process.get('childProcessEvidence')=='children':
+        # Other background children can outlive the old foreground Codex.
+        return prompt_proof and shell_foreground and agent_running is False
     if process.get('verdict') == 'unverifiable':return prompt_proof
     evidence = process.get('foregroundProcessEvidence')
     if evidence is not None:
@@ -131,10 +136,7 @@ def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=N
                 or not isinstance(evidence.get('capturedAgeMs'),(int,float))
                 or not 0 <= evidence['capturedAgeMs'] <= 2000):return False
     if process.get('hasChildProcesses') is not False:return False
-    foreground = process.get('foregroundProcess')
-    if not isinstance(foreground,str):return False
-    name = foreground.strip().strip('"\'').replace('\\','/').rsplit('/',1)[-1].lower()
-    return name in ('powershell','powershell.exe','pwsh','pwsh.exe') and not screen.get('draft')
+    return shell_foreground and not screen.get('draft')
 
 
 def quit_footer_visible(screen, sid):
@@ -349,7 +351,12 @@ class OrcaAdapter:
             except RpcError as exc:
                 if exc.code not in ('method_not_found','rpc_method_not_found','unsupported_method','timeout'):raise
                 process = None
-            if shell_exit_confirmed(screen,sid,process,terminal,incarnation):return 'shell'
+            agent_running=None
+            if (process and process.get('childProcessEvidence')=='children'
+                    and re.fullmatch(r'PS .+>\s*',next((row.strip() for row in reversed(screen.get('tail',[])) if row.strip()),''))):
+                agent_running=self.rpc.call('terminal.isRunningAgent',{'terminal':terminal,
+                    'expectedIncarnationId':incarnation}).get('isRunningAgent')
+            if shell_exit_confirmed(screen,sid,process,terminal,incarnation,agent_running=agent_running):return 'shell'
             # Some managed panes run Codex as the root process. Its exit footer
             # is then the last output and there will never be a PS prompt.
             try:

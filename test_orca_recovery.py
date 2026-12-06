@@ -532,6 +532,9 @@ class OrcaRecovery(unittest.TestCase):
         self.assertTrue(module.shell_exit_confirmed(screen,'chat',process,'pane','inc'))
         self.assertFalse(module.shell_exit_confirmed(screen,'chat',
             dict(process,childProcessEvidence='children'),'pane','inc'))
+        shell=dict(process,foregroundProcess='powershell.exe',childProcessEvidence='children')
+        self.assertTrue(module.shell_exit_confirmed(screen,'chat',shell,'pane','inc',agent_running=False))
+        self.assertFalse(module.shell_exit_confirmed(screen,'chat',shell,'pane','inc',agent_running=True))
         self.assertFalse(module.shell_exit_confirmed(dict(screen,tail=['codex resume chat','Ask Codex']), 'chat',process,'pane','inc'))
 
     def test_explicit_idle_repair_requires_fresh_depleted_quota(self):
