@@ -88,12 +88,28 @@ def quota_reminder(screen):
 def selected_goal_resume_menu(screen, objective):
     if screen.get('source')!='screen' or screen.get('draft') or not isinstance(objective,str):
         return False
-    text='\n'.join(screen.get('tail',[]))
-    menu=re.search(r'^\s*Resume paused goal\?\s*\n\s*Goal:\s*(.*?)\n'
-        r'\s*[>›❯]\s*1\.\s+Resume goal\s+Mark it active and continue when idle\s*\n'
-        r'\s*2\.\s+Leave paused[^\n]*\n\s*enter select\s*[·•]\s*esc back',
-        text,re.MULTILINE|re.DOTALL|re.IGNORECASE)
-    return bool(menu and objective.split() and menu.group(1).split()==objective.split())
+    rows=screen.get('tail',[])
+    title='Resume paused goal?'
+    for index, row in enumerate(rows):
+        if not row.rstrip().endswith(title):
+            continue
+        column=len(row.rstrip())-len(title)
+        # The centered menu overlays the transcript instead of clearing
+        # the whole terminal. Its focus marker can sit left of the title.
+        menu_rows=[]
+        for line in rows[index:index+32]:
+            text=line[column:]
+            marker=re.search(r'[>›❯]\s{0,2}$',line[max(0,column-3):column])
+            if marker and re.match(r'\s*[12]\.',text):
+                text=marker.group()+text
+            menu_rows.append(text)
+        menu=re.match(r'Resume paused goal\?\s*\n\s*Goal:\s*(.*?)\n'
+            r'\s*[>›❯]\s*1\.\s+Resume goal\s+Mark it active and continue when idle\s*\n'
+            r'\s*2\.\s+Leave paused[^\n]*\n\s*enter select\s*[·•]\s*esc back',
+            '\n'.join(menu_rows),re.DOTALL|re.IGNORECASE)
+        if menu and objective.split() and menu.group(1).split()==objective.split():
+            return True
+    return False
 
 def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=None):
     text = '\n'.join(screen.get('tail', []))

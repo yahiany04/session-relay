@@ -133,6 +133,13 @@ class NativeFixture:
                     ('› ' if selected else '  ')+'1. Resume goal  Mark it active and continue when idle',
                     ('  ' if selected else '› ')+'2. Leave paused  Keep it paused; use /goal resume later','',
                     'enter select · esc back']
+                if self.goal_menu=='overlay':
+                    overlay=[]
+                    for line in tail:
+                        left='Existing transcript text'.ljust(47)
+                        if line.startswith('› '):left=left[:45]+'› ';line=line[2:]
+                        overlay.append(left+line if line else '')
+                    tail=overlay
             else:tail=['\u203a Ask Codex']
             return {'terminal':{'source':'screen','tail':tail}}
         if method=='terminal.send':
@@ -287,7 +294,7 @@ class OrcaRecovery(unittest.TestCase):
                     created=next(data for phase,data in events if phase=='resume-process-created')
                     self.assertEqual(created.get('pty_id'),'replacement-pty')
                 self.assertEqual(f.submissions,0 if auto_goal or auto_goal_completed else 1)
-                self.assertEqual(f.menu_confirms,int(goal_menu=='resume'))
+                self.assertEqual(f.menu_confirms,int(goal_menu in ('resume','overlay')))
                 if not native_profile:self.assertFalse(any(m.startswith('accounts.') for m,_ in f.calls))
                 commands=[p['text'] for m,p in f.calls if m=='terminal.send' and '$env:CODEX_HOME=' in p.get('text','')]
                 commands += [p['command'] for m,p in f.calls if m=='terminal.create']
@@ -329,6 +336,8 @@ class OrcaRecovery(unittest.TestCase):
     def test_existing_goal_is_resumed_with_budget_preserved(self):self.run_case(goal=True)
     def test_goal_resume_menu_is_confirmed_in_the_verified_pane(self):
         self.run_case(goal=True,goal_menu='resume')
+    def test_goal_resume_menu_drawn_over_existing_transcript_is_confirmed(self):
+        self.run_case(goal=True,goal_menu='overlay')
     def test_delayed_quit_is_reconciled_without_repeating_quit(self):
         self.run_case(goal=True,goal_menu='resume',delayed_quit=True)
     def test_ambiguous_menu_enter_is_reconciled_without_pressing_twice(self):
