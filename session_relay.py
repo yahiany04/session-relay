@@ -29,6 +29,7 @@ _APPLICATION_MODULES = (
     "session_relay",
     "transcript",
     "watchdog",
+    "windows_shutdown",
 )
 _JS_RESOURCES = ("orca_pipe.cjs", "desktop_bridge.cjs")
 

@@ -222,7 +222,7 @@ class QuotaLoop(unittest.TestCase):
             self.assertNotIn('Waiting for allowance reset',message)
             self.assertEqual(adapter.calls,[])
 
-    def test_orca_reconciles_durable_quit_without_a_live_codex_owner(self):
+    def test_orca_reconciles_shutdown_and_startup_without_a_live_codex_owner(self):
         with self.environment('orca') as (c,accounts,adapter,root,cfg):
             sid=adapter.rows[0]['id']
             target=dict(accounts.records[0],key='new',orca_id='native-new')
@@ -230,13 +230,16 @@ class QuotaLoop(unittest.TestCase):
             accounts.find=lambda key:next((record for record in accounts.records if record['key']==key),None)
             accounts.quotas.update(only=accounts.quota(100,100),new=accounts.quota(80,100))
             adapter.rows.clear()
-            operation={'id':'quit','state':'needs-attention','app':'orca','sessions':[sid],
-                'outgoing':'only','target':'new','phase':'quit-codex','metadata':{'session':sid}}
-            c.unresolved.append(operation)
-            with patch.object(adapter,'reconcile_handoff',create=True,return_value=True) as reconcile:
-                c.cycle()
-                reconcile.assert_called_once_with(operation,target,c.journal_phase)
-            self.assertEqual(operation['state'],'complete')
+            for phase in ('quit-codex','orca-exit-confirmed','preserve-session','resume-process',
+                    'resume-process-created','continuation-accepted'):
+                with self.subTest(phase=phase):
+                    operation={'id':phase,'state':'needs-attention','app':'orca','sessions':[sid],
+                        'outgoing':'only','target':'new','phase':phase,'metadata':{'session':sid}}
+                    c.unresolved.append(operation)
+                    with patch.object(adapter,'reconcile_handoff',create=True,return_value=True) as reconcile:
+                        c.cycle()
+                        reconcile.assert_called_once_with(operation,target,c.journal_phase)
+                    self.assertEqual(operation['state'],'complete')
             self.assertEqual(adapter.calls,[])
 
     def test_orca_waits_at_zero_then_switches_to_sky_and_leaves_healthy_sky_running(self):

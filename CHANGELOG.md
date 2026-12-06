@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.32
+
+- Finish a stuck Codex shutdown on Windows after checking the original pane, quit footer, stopped turn, Goal, and exact childless Codex process. Wait for exit before relaunching the chat.
+- Verify the destination during startup even before the reopened Codex chat appears in Orca's live chat list.
+
 ## 1.0.31
 
 - Reconcile an Orca handoff after Codex has exited and disappeared from live discovery. Verify the same stopped turn, Goal and pane before starting the replacement, without sending Quit again.

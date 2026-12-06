@@ -2,6 +2,7 @@ from __future__ import annotations
 import json, os, pathlib, re, shutil, sqlite3, time, uuid
 from accounts import identity, protected_json, read_goal, transfer_goal, codex_binary, inherit_project_trust, database_connection, plain_path, codex_state_home, LOCALDATA, load_json, atomic_json
 from local_rpc import OrcaRpc, RpcError
+from windows_shutdown import find_shutdown_process, terminate_shutdown_process
 from transcript import read_transcript, resume_arguments, permission_policy_equal, powershell_quote
 from recovery_policy import proxy_session, recovery_error
 
@@ -120,6 +121,7 @@ def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=N
     if screen.get('source') != 'screen' or not exit_hint or not lines:return False
     prompt_proof = bool(re.fullmatch(r'PS .+>\s*', lines[-1])) and not screen.get('draft')
     if process is None:return prompt_proof
+    if process.get('childProcessEvidence')=='children':return False
     if process.get('verdict') == 'unverifiable':return prompt_proof
     evidence = process.get('foregroundProcessEvidence')
     if evidence is not None:
@@ -133,6 +135,20 @@ def shell_exit_confirmed(screen, sid, process=None, terminal=None, incarnation=N
     if not isinstance(foreground,str):return False
     name = foreground.strip().strip('"\'').replace('\\','/').rsplit('/',1)[-1].lower()
     return name in ('powershell','powershell.exe','pwsh','pwsh.exe') and not screen.get('draft')
+
+
+def quit_footer_visible(screen, sid):
+    if screen.get('source')!='screen' or screen.get('draft'):
+        return False
+    lines=[row.strip() for row in screen.get('tail',[]) if row.strip()]
+    if len(lines)<4:
+        return False
+    # Require the exit footer at the bottom, after the most recent command.
+    footer=lines[-4:]
+    return (footer[0].startswith('Token usage:') and footer[1]=='To continue this session, run:'
+        and footer[2].casefold()==f'codex resume {sid}'.casefold()
+        and footer[3].startswith('Or run codex resume and select '))
+
 
 class OrcaAdapter:
     def __init__(self, accounts, rpc=None):
@@ -343,6 +359,39 @@ class OrcaAdapter:
             except RpcError as exc:
                 if exc.code not in ('method_not_found','rpc_method_not_found','unsupported_method','timeout'):raise
         raise OrcaExitUnverified('Codex exit was not verified in the original PowerShell pane')
+
+    def close_stalled_quit(self, original, stop, operation, journal):
+        """Finish an already requested quit only with fresh, exact shutdown evidence."""
+        metadata=operation.get('metadata',{})
+        if (metadata.get('shutdown_process') or
+                time.time()-operation.get('updated_at',time.time())<30):
+            return False
+        sid=original['id']
+        pane={'terminal':stop['terminal'],'expectedIncarnationId':stop['incarnation']}
+        screen_args={**pane,'screen':True,'limit':3500}
+        screen=self.rpc.call('terminal.read',screen_args)['terminal']
+        if not quit_footer_visible(screen,sid):
+            return False
+        inspected=self.rpc.call('terminal.inspectProcess',{**pane,'scanChildProcesses':True})['process']
+        evidence=inspected.get('foregroundProcessEvidence') or {}
+        if (inspected.get('foregroundExitWatched') is not True
+                or str(inspected.get('foregroundProcess','')).lower() not in ('codex','codex.exe')
+                or evidence.get('ptyId')!=stop['terminal'] or evidence.get('ptyIncarnationId')!=stop['incarnation']
+                or not isinstance(evidence.get('capturedAgeMs'),(int,float))
+                or not 0<=evidence['capturedAgeMs']<=2000):
+            return False
+        native=self.rpc.call('terminal.agentStatus',pane).get('agentStatus') or {}
+        if native.get('status')!='idle' or native.get('isRunningAgent') is not True:
+            return False
+        process=find_shutdown_process(sid)
+        quit_time=operation['updated_at']
+        if not process or process['started']>=int(quit_time*10_000_000)+116_444_736_000_000_000:
+            return False
+        self.verify_source_stop(original,stop)
+        if not quit_footer_visible(self.rpc.call('terminal.read',screen_args)['terminal'],sid):
+            return False
+        journal('quit-codex',{**metadata,'shutdown_process':process})
+        return terminate_shutdown_process(process)
 
     def replace_exited_pane(self, original, fresh, target, destination, command, journal):
         if not all(original.get(k) for k in ('worktree','tab_id','leaf_id')):
@@ -873,6 +922,8 @@ class OrcaAdapter:
             try:
                 kind=self.wait_for_shell_exit(stop['terminal'],stop['incarnation'],sid,timeout=2)
             except OrcaExitUnverified:
+                if phase=='quit-codex':
+                    self.close_stalled_quit(original,stop,operation,journal)
                 return False
             if previous_exit and previous_exit.get('exit_kind')!=kind:return False
             exited=dict(stop,exit_kind=kind)

@@ -10,7 +10,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.31'
+VERSION = '1.0.32'
 
 def config():
     try: return load_json(CONFIG)
@@ -1227,9 +1227,9 @@ class Controller:
                         continue
                     # /quit removes the live owner. The adapter independently
                     # verifies the original turn, Goal and pane before startup.
-                    if (quota_ok and (post_quit or current_source and (settling
-                            or current_source.get('status')!='running'
-                                and (native_failure or depleted(outgoing_quota,0))))):
+                    if (quota_ok and (post_quit or settling or current_source
+                            and current_source.get('status')!='running'
+                            and (native_failure or depleted(outgoing_quota,0)))):
                         live_setting=config().get(app,{})
                         if not live_setting.get('enabled') or not set(operation['sessions'])<=set(live_setting.get('sessions',[])):
                             continue
@@ -1238,6 +1238,8 @@ class Controller:
                             recovered=reconcile(operation,target,self.journal_phase)
                             safe=safe or recovered
                             if recovered:reconciled_orca.update(operation['sessions'])
+                            elif phase=='quit-codex':messages[app]='Waiting for the original Codex process to exit'
+                            elif settling:messages[app]='Waiting to verify the reopened Orca chat'
                             else:messages[app]='Waiting for the current Orca turn to settle before switching'
                         except OrcaHandoffSuperseded as exc:
                             orca_superseded_stop=True

@@ -178,6 +178,51 @@ class NativeFixture:
 
 
 class OrcaRecovery(unittest.TestCase):
+    def test_stalled_quit_closes_only_the_proven_original_process_once(self):
+        sid='chat'
+        stop={'terminal':'pane','incarnation':'inc'}
+        original=dict(stop,id=sid)
+        operation={'updated_at':100,'metadata':{'session':sid,'terminal':'pane'}}
+        footer={'source':'screen','tail':['Token usage: total=123','To continue this session, run:',
+            'codex resume chat','Or run codex resume and select Chat.']}
+        evidence={'ptyId':'pane','ptyIncarnationId':'inc','capturedAgeMs':0}
+        observed={'foregroundProcess':'codex','foregroundExitWatched':True,'foregroundProcessEvidence':evidence}
+        native={'status':'idle','isRunningAgent':True}
+        replies={'terminal.read':{'terminal':footer},'terminal.inspectProcess':{'process':observed},
+            'terminal.agentStatus':{'agentStatus':native}}
+        class Rpc:
+            def call(self,method,params):
+                assert params['expectedIncarnationId']=='inc'
+                return replies[method]
+        process={'pid':123,'started':116_444_736_900_000_000}
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(module,'LOCALDATA',pathlib.Path(folder)), \
+                patch.object(module.time,'time',return_value=150), \
+                patch.object(module,'find_shutdown_process',return_value=process) as find, \
+                patch.object(module,'terminate_shutdown_process',return_value=True) as terminate:
+            a=module.OrcaAdapter(object(),Rpc())
+            a.verify_source_stop=Mock()
+            def journal(phase,metadata):
+                self.assertEqual(phase,'quit-codex')
+                operation['metadata']=metadata
+                terminate.assert_not_called()
+            for group,key,bad in ((footer,'draft','typing'),(footer,'tail',footer['tail']+['unrelated output']),
+                    (evidence,'ptyIncarnationId','different'),(native,'status','working'),
+                    (process,'started',116_444_737_100_000_000)):
+                with self.subTest(key=key,bad=bad),patch.dict(group,{key:bad}):
+                    self.assertFalse(a.close_stalled_quit(original,stop,operation,journal))
+            find.return_value=None  # E.g. a child process or multiple owners.
+            self.assertFalse(a.close_stalled_quit(original,stop,operation,journal))
+            find.return_value=process
+            a.verify_source_stop.side_effect=RuntimeError('The user changed the turn')
+            with self.assertRaises(RuntimeError):a.close_stalled_quit(original,stop,operation,journal)
+            terminate.assert_not_called()
+            a.verify_source_stop.side_effect=None
+            self.assertTrue(a.close_stalled_quit(original,stop,operation,journal))
+            self.assertFalse(a.close_stalled_quit(original,stop,operation,journal))
+            terminate.assert_called_once_with(process)
+
     def run_case(self, *, error='quota', outcome='running', goal=False, auto_goal=False,
             custom_shell=False, direct_pane=False, native_profile=True,
             post_policy_mismatch=False,missing_fresh_context=False,workspace_policy=None,
@@ -485,6 +530,8 @@ class OrcaRecovery(unittest.TestCase):
         process={'foregroundProcess':'codex','hasChildProcesses':True,
             'foregroundProcessEvidence':{'verdict':'unverifiable','reason':'process_table_unreadable'}}
         self.assertTrue(module.shell_exit_confirmed(screen,'chat',process,'pane','inc'))
+        self.assertFalse(module.shell_exit_confirmed(screen,'chat',
+            dict(process,childProcessEvidence='children'),'pane','inc'))
         self.assertFalse(module.shell_exit_confirmed(dict(screen,tail=['codex resume chat','Ask Codex']), 'chat',process,'pane','inc'))
 
     def test_explicit_idle_repair_requires_fresh_depleted_quota(self):
