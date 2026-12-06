@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.31
+
+- Reconcile an Orca handoff after Codex has exited and disappeared from live discovery. Verify the same stopped turn, Goal and pane before starting the replacement, without sending Quit again.
+- Treat a timeout while checking for terminal exit as a live shell rather than failing chat discovery.
+
 ## 1.0.30
 
 - Confirm the native Resume Goal menu after a verified Orca handoff, with a saved action record to prevent pressing Enter twice after a restart. Chats without a Goal still receive one Continue.

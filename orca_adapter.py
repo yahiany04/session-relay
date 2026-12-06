@@ -13,6 +13,10 @@ class OrcaHandoffSuperseded(RuntimeError):
     pass
 
 
+class OrcaExitUnverified(RuntimeError):
+    pass
+
+
 def write_accepted(result):
     send = result.get('send') or result
     settlement = send.get('writeSettlement')
@@ -265,8 +269,12 @@ class OrcaAdapter:
                         and ((goal and goal.get('status')=='usage_limited')
                         or (info.get('status')=='failed' and recovery_error(info.get('error_kind')))))
                     if not limited:continue
-                    wait=self.rpc.call('terminal.wait',{'terminal':terminal['handle'],
-                        'expectedIncarnationId':binding['incarnation'],'for':'exit','timeoutMs':1}).get('wait')
+                    try:
+                        wait=self.rpc.call('terminal.wait',{'terminal':terminal['handle'],
+                            'expectedIncarnationId':binding['incarnation'],'for':'exit','timeoutMs':1}).get('wait')
+                    except RpcError as exc:
+                        if exc.code != 'timeout':raise
+                        continue  # A live shell is not a live Codex chat.
                     if not exited_pane(wait,terminal['handle']):continue
                     state='exited';info['_exited_pane']=True
                     if goal and goal.get('status')=='usage_limited':info.update(status='failed',error_kind='quota')
@@ -318,7 +326,7 @@ class OrcaAdapter:
                 if exited_pane(wait,terminal):return 'exited'
             except RpcError as exc:
                 if exc.code not in ('method_not_found','rpc_method_not_found','unsupported_method','timeout'):raise
-        raise RuntimeError('Codex exit was not verified in the original PowerShell pane')
+        raise OrcaExitUnverified('Codex exit was not verified in the original PowerShell pane')
 
     def replace_exited_pane(self, original, fresh, target, destination, command, journal):
         if not all(original.get(k) for k in ('worktree','tab_id','leaf_id')):
@@ -529,9 +537,10 @@ class OrcaAdapter:
         goal=read_goal(original['home'],original['id'])
         if stop.get('pause_receipt'):
             if not owned_goal_pause(stop['pause_receipt'],goal):
-                raise RuntimeError('The original Goal pause changed during handoff')
-        elif not goal_owner_preserved(original.get('_goal'),goal):
-            raise RuntimeError('A Goal was added during handoff')
+                raise OrcaHandoffSuperseded('The original Goal pause changed during handoff')
+        elif (not goal_owner_preserved(original.get('_goal'),goal)
+                or goal and goal.get('status')!='usage_limited'):
+            raise OrcaHandoffSuperseded('The original Goal changed during handoff')
         return goal
 
     def quit_source(self, original, fresh, stop, journal):
@@ -838,14 +847,20 @@ class OrcaAdapter:
                 'expectedIncarnationId':fresh['incarnation'],'screen':True,'limit':2500})['terminal']
             if not idle_tui(screen) and not quota_reminder(screen):return False
             exited=self.quit_source(original,fresh,stop,journal)
-        elif phase=='quit-codex':
+        elif phase in ('quit-codex','orca-exit-confirmed','preserve-session'):
             # A lost reply cannot authorize another /quit.
-            kind=self.wait_for_shell_exit(stop['terminal'],stop['incarnation'],sid,timeout=2)
+            previous_exit=operation.get('orca_exit_receipts',{}).get(sid)
+            if phase!='quit-codex' and not previous_exit:return False
+            if any(stop.get(k)!=original.get(k) or not stop.get(k) for k in ('terminal','incarnation')):
+                return False
+            self.verify_source_stop(original,stop)
+            try:
+                kind=self.wait_for_shell_exit(stop['terminal'],stop['incarnation'],sid,timeout=2)
+            except OrcaExitUnverified:
+                return False
+            if previous_exit and previous_exit.get('exit_kind')!=kind:return False
             exited=dict(stop,exit_kind=kind)
-            journal('orca-exit-confirmed',exited)
-        elif phase in ('orca-exit-confirmed','preserve-session'):
-            exited=operation.get('orca_exit_receipts',{}).get(sid)
-            if not exited:return False
+            if phase=='quit-codex':journal('orca-exit-confirmed',exited)
         elif phase in ('resume-process','resume-process-created','verify-account','verify-account-intent',
                 'verify-account-sent','orca-destination-verified','send-continuation','continuation-accepted'):
             pane=operation.get('orca_target_panes',{}).get(sid)

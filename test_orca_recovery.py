@@ -176,7 +176,7 @@ class OrcaRecovery(unittest.TestCase):
             post_policy_mismatch=False,missing_fresh_context=False,workspace_policy=None,
             post_context_changes=None,interrupt_goal=None,status_required=False,
             crash_after_continue_accept=False,auto_goal_completed=False,stale_provider_identity=False,
-            goal_menu=None,crash_after_menu_enter=False):
+            goal_menu=None,crash_after_menu_enter=False,delayed_quit=False):
         with tempfile.TemporaryDirectory() as folder:
             root=pathlib.Path(folder);f=NativeFixture(root,error=error,outcome=outcome,goal=goal,
                 auto_goal=auto_goal,custom_shell=custom_shell,direct_pane=direct_pane,
@@ -232,7 +232,18 @@ class OrcaRecovery(unittest.TestCase):
                     or missing_fresh_context or post_context_changes or interrupt_goal=='manual'
                     or crash_after_continue_accept or crash_after_menu_enter
                     or goal_menu in ('wrong-goal','leave-paused','manual-pause'))
-                if interrupt_goal:
+                if delayed_quit:
+                    with patch.object(a,'wait_for_shell_exit',side_effect=module.OrcaExitUnverified(
+                            'PowerShell was slow to settle')), self.assertRaises(module.OrcaExitUnverified):
+                        a.rotate(['chat'],target,journal)
+                    self.assertEqual(operation['phase'],'quit-codex')
+                    self.assertEqual(f.stage,'quit')
+                    self.assertEqual(f.submissions,0)
+                    stack.enter_context(patch.object(module.time,'monotonic',lambda:next(clock)/10))
+                    self.assertTrue(a.reconcile_handoff(operation,target,journal))
+                    self.assertEqual(phases.count('quit-codex'),1)
+                    self.assertEqual(phases.count('session-recovered'),1)
+                elif interrupt_goal:
                     with self.assertRaises(module.OrcaHandoffPending):a.rotate(['chat'],target,journal)
                     self.assertEqual(f.read_goal(f.original['home'],'chat')['status'],'active')
                     self.assertFalse(any(m=='terminal.send' and p.get('interrupt') for m,p in f.calls))
@@ -318,6 +329,8 @@ class OrcaRecovery(unittest.TestCase):
     def test_existing_goal_is_resumed_with_budget_preserved(self):self.run_case(goal=True)
     def test_goal_resume_menu_is_confirmed_in_the_verified_pane(self):
         self.run_case(goal=True,goal_menu='resume')
+    def test_delayed_quit_is_reconciled_without_repeating_quit(self):
+        self.run_case(goal=True,goal_menu='resume',delayed_quit=True)
     def test_ambiguous_menu_enter_is_reconciled_without_pressing_twice(self):
         self.run_case(goal=True,goal_menu='resume',crash_after_menu_enter=True)
     def test_resume_menu_preserves_other_goals_manual_pauses_and_leave_paused(self):
@@ -608,7 +621,9 @@ class OrcaRecovery(unittest.TestCase):
                     if method=='session.tabs.listAll':return {'snapshots':[]}
                     if method=='terminal.list':return {'terminals':[{'handle':'pane','incarnationId':'inc','connected':False,'ptyId':'pty','worktreeId':'work'}]}
                     if method=='terminal.read':return {'terminal':{'source':'screen','tail':['Token usage: total=123','To continue this session, run:','codex resume chat']}}
-                    if method=='terminal.wait':return {'wait':{'handle':'pane','condition':'exit','satisfied':self.exited,'status':'exited' if self.exited else 'running'}}
+                    if method=='terminal.wait':
+                        if not self.exited:raise module.RpcError('timeout','timeout')
+                        return {'wait':{'handle':'pane','condition':'exit','satisfied':True,'status':'exited'}}
                     raise AssertionError(method)
             rpc=Rpc();info={'id':'chat','path':str(path),'status':'failed','error_kind':'quota','turn_id':'before','model':'chosen','effort':'xhigh'}
             with patch.object(module,'LOCALDATA',root),patch.object(module,'read_transcript',side_effect=lambda *_:dict(info)),patch.object(module,'read_goal',return_value=None),patch.object(module,'protected_json',return_value={}),patch.object(module,'identity',return_value={'key':'verified'}):

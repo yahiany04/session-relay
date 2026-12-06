@@ -10,7 +10,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.30'
+VERSION = '1.0.31'
 
 def config():
     try: return load_json(CONFIG)
@@ -1218,9 +1218,21 @@ class Controller:
                     settling=phase in ('resume-process','resume-process-created','verify-account','verify-account-intent',
                         'verify-account-sent','orca-destination-verified','send-continuation','continuation-accepted')
                     quota_ok=available(quota,0) or phase in ('send-continuation','continuation-accepted')
-                    if (quota_ok and current_source
-                            and (settling or current_source.get('status')!='running'
-                                and (native_failure or depleted(outgoing_quota,0)))):
+                    post_quit=phase in ('quit-codex','orca-exit-confirmed','preserve-session')
+                    if post_quit and any(
+                            row['id']==operation['sessions'][0] and (
+                                row.get('status')=='running' or row.get('waiting')
+                                or any(row.get(key)!=source_context.get(key) for key in ('terminal','incarnation')))
+                            for row in discovered.get(app,[])):
+                        continue
+                    # /quit removes the live owner. The adapter independently
+                    # verifies the original turn, Goal and pane before startup.
+                    if (quota_ok and (post_quit or current_source and (settling
+                            or current_source.get('status')!='running'
+                                and (native_failure or depleted(outgoing_quota,0))))):
+                        live_setting=config().get(app,{})
+                        if not live_setting.get('enabled') or not set(operation['sessions'])<=set(live_setting.get('sessions',[])):
+                            continue
                         self.journal=operation
                         try:
                             recovered=reconcile(operation,target,self.journal_phase)
