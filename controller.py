@@ -12,7 +12,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.36'
+VERSION = '1.0.37'
 
 def config():
     try: return load_json(CONFIG)
@@ -1030,8 +1030,14 @@ class Controller:
             if hasattr(adapter, 'selectable_sessions'):
                 try: choices[app] = adapter.selectable_sessions(discovered.get(app, []))
                 except Exception: pass
+        attention=dict(self.attention)
+        if 'orca' in attention:
+            selected=set(config().get('orca',{}).get('sessions',[]))
+            if not any(op.get('app')=='orca' and op.get('state')!='waiting'
+                    and selected.intersection(op.get('sessions',[])) for op in self.unresolved):
+                attention.pop('orca')
         try:atomic_json(STATUS, {'updated_at':time.time(), 'pid':os.getpid(), 'messages':messages,
-            'sessions':public, 'accounts':rows, 'logs':self.logs, 'attention':self.attention, 'version':VERSION,
+            'sessions':public, 'accounts':rows, 'logs':self.logs, 'attention':attention, 'version':VERSION,
             'selectable_sessions':choices,
             'refresh':{'running':bool(self.refresh_futures), 'last_completed':self.refresh_completed, 'interval_seconds':ACCOUNT_REFRESH_SECONDS}})
         except OSError:
@@ -1112,7 +1118,8 @@ class Controller:
         self.active_keys=active_keys
         self.auto_continue.reconcile(discovered.get('codex',[]),self.accounts.current_desktop_key())
         self.refresh_accounts(active_keys)
-        self.publish(discovered, {app: self.attention.get(app, 'Checking selected chats and allowances') for app in self.adapters})
+        self.publish(discovered, {app: self.attention.get(app, 'Checking selected chats and allowances')
+            if app=='codex' else 'Checking selected chats and allowances' for app in self.adapters})
         for operation in self.interruption_receipts:
             for metadata in confirmed_interruptions(operation):
                 row = next((s for s in discovered.get('codex', []) if s['id'] == metadata.get('session')), None)

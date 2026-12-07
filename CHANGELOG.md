@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.37
+
+- Use the verified running Orca turn when the terminal still shows a quota banner from before the switch. Keep review notices scoped to selected chats.
+
 ## 1.0.36
 
 - Finish the account switch after verifying the original Codex shutdown. On Windows, corroborate an exit footer with the original terminal's output and the exact process when Orca's foreground status is stale.

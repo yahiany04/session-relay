@@ -69,11 +69,14 @@ def screen_quota(info, screen, *, verified_at=None):
     text='\n'.join(screen.get('tail',[])).lower()
     matches=list(re.finditer(r"you(?:'|\u2019)?ve hit your usage limit|you have hit your usage limit|usage limit reached",text))
     started=info.get('_turn_started_at_ms')
+    observed=info.get('agent_updated_at')
+    working_hook=(info.get('agent_state') in ('working','running') and isinstance(started,(int,float))
+        and isinstance(observed,(int,float)) and observed>=started)
     turn=info.get('turn_id')
     if (info.get('status')=='running' and turn and info.get('_started_turn_id')==turn
             and info.get('_context_turn_id')==turn and isinstance(verified_at,(int,float))
             and isinstance(started,(int,float)) and started>=verified_at*1000
-            and not idle_tui(screen)):
+            and (working_hook or not idle_tui(screen))):
         # The replacement pane can still display the old login's quota banner
         # underneath an active native turn.
         return
