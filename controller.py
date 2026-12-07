@@ -12,7 +12,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.34'
+VERSION = '1.0.35'
 
 def config():
     try: return load_json(CONFIG)
@@ -1259,13 +1259,33 @@ class Controller:
                 safe=safe or verified
                 target=self.accounts.find(operation.get('target'))
                 reconcile=getattr(self.adapters[app],'reconcile_handoff',None)
-                if (not safe and reconcile and target and setting.get('enabled')
+                if (not safe and reconcile and setting.get('enabled')
                         and len(operation.get('sessions',[]))==1
                         and set(operation['sessions'])<=set(setting.get('sessions',[]))
                 and phase in ('orca-goal-paused','orca-goal-pause-intent','orca-awaiting-turn','orca-stop-confirmed',
                     'select-account',*ORCA_EXIT_PHASES,*ORCA_STARTUP_PHASES)):
                     self.keep_awake=True
-                    quota=self.accounts.probe(target,home=target.get('orca_home'))
+                    quota=self.accounts.probe(target,home=target.get('orca_home')) if target else {}
+                    sid=operation['sessions'][0]
+                    returning=operation.get('returning_from_weekly')
+                    if phase=='orca-awaiting-turn' and (
+                            not available(quota,0) or returning and weekly_fallback(quota)):
+                        # Waiting has not stopped, paused, or launched a chat.
+                        # A different saved login can take over this intent.
+                        uncertain={record['key'] for record in self.accounts.records
+                            if self.orca_account_waiting(sid,record['key'],self.accounts.quotas.get(record['key'],{}))}
+                        replacement,_=choose_destination(self.accounts,app,operation.get('outgoing'),
+                            {self.accounts.current_desktop_key()},uncertain,0,five_hour_only=bool(returning),
+                            preferred_keys=orca_priority)
+                        if replacement:
+                            target=replacement
+                            quota=self.accounts.quotas[target['key']]
+                            operation['target']=target['key']
+                            operation['target_quota']={k:quota.get(k) for k in ('reset_at','weekly_reset_at')}
+                            operation['target_quota']['allowance_generation']=quota.get('_allowance_generation',0)
+                            self.journal=operation
+                            self.save_journal()
+                            self.note('Orca: the queued handoff found another saved account with allowance.')
                     current_source=next((r for r in discovered.get(app,[]) if r['id']==operation['sessions'][0]),None)
                     settling=phase in ORCA_STARTUP_PHASES
                     post_quit=phase in ORCA_EXIT_PHASES
@@ -1274,9 +1294,12 @@ class Controller:
                     outgoing_quota=(self.accounts.probe(outgoing,
                         home=source_context.get('home') or current_source.get('home'))
                         if outgoing and current_source and not (settling or post_quit) else {})
-                    weekly_return=(operation.get('returning_from_weekly') and weekly_fallback(outgoing_quota)
+                    weekly_return=(returning and weekly_fallback(outgoing_quota)
                         and not weekly_fallback(quota))
-                    source_recoverable=(current_source and current_source.get('status')!='running'
+                    # Orca's agent hook can still say working after the native
+                    # transcript settles. The adapter checks the exact turn.
+                    source_recoverable=(current_source and (phase=='orca-awaiting-turn'
+                        or current_source.get('status')!='running')
                         and (needs_switch(current_source,outgoing_quota,0) or depleted(outgoing_quota,0)))
                     quota_ok=available(quota,0) or phase in ('send-continuation','continuation-accepted')
                     if post_quit and any(
@@ -1288,7 +1311,7 @@ class Controller:
                         continue
                     # /quit removes the live owner. The adapter independently
                     # verifies the original turn, Goal and pane before startup.
-                    if quota_ok and (post_quit or settling or weekly_return or source_recoverable):
+                    if target and quota_ok and (post_quit or settling or weekly_return or source_recoverable):
                         live_setting=config().get(app,{})
                         if not live_setting.get('enabled') or not set(operation['sessions'])<=set(live_setting.get('sessions',[])):
                             continue

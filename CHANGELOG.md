@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.35
+
+- Check the native turn when Orca still reports a depleted chat as working. Show the pending turn boundary when a destination already has allowance.
+- Check other saved accounts if a queued handoff loses its destination before the original turn settles.
+
 ## 1.0.34
 
 - Recover monitoring after a stalled Orca shutdown when a replacement pane starts a newer turn with the same chat and Goal. Require a verified destination pane before recording a successful switch.

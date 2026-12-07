@@ -227,6 +227,42 @@ class QuotaLoop(unittest.TestCase):
             self.assertFalse(c.unresolved)
             self.assertEqual(json.loads((root/'journal.json').read_text())['state'],'complete')
 
+    def test_orca_checks_the_turn_boundary_when_the_working_hook_is_stale(self):
+        with self.environment('orca') as (c,accounts,adapter,root,_cfg):
+            accounts.records.append(dict(accounts.records[0],key='five-hour',orca_id='native-five'))
+            accounts.find=lambda key:next((r for r in accounts.records if r['key']==key),None)
+            accounts.quotas['five-hour']=accounts.quota(100,200)
+            row=adapter.rows[0]
+            row.update(status='running',error_kind=None,goal_status='active')
+            native_settled=False
+            rotate=adapter.rotate
+            def wait_for_turn(ids,target,journal):
+                journal('orca-recovery-context',{'context':{'chat':dict(row)}})
+                journal('orca-awaiting-turn',{'session':'chat','turn':row['turn_id']})
+                raise orca_adapter.OrcaHandoffPending('Waiting for the current Orca turn')
+            def reconcile(operation,target,journal):
+                self.assertEqual(row['status'],'running')
+                if not native_settled:return False
+                rotate(['chat'],target,journal)
+                return True
+            adapter.rotate=wait_for_turn
+            adapter.reconcile_handoff=reconcile
+            c.cycle();c.cycle()
+            self.assertIn('Waiting for the current Orca turn',
+                json.loads((root/'status.json').read_text())['messages']['orca'])
+            self.assertEqual(adapter.calls,[])
+            accounts.quotas['five-hour']=accounts.quota(0,200)
+            c.cycle()
+            self.assertIn('stay queued',json.loads((root/'status.json').read_text())['messages']['orca'])
+            accounts.records.append(dict(accounts.records[0],key='newly-saved',orca_id='new-native'))
+            accounts.quotas['newly-saved']=accounts.quota(100,300)
+            c.cycle()
+            self.assertEqual(c.unresolved[0]['target'],'newly-saved')
+            native_settled=True
+            c.cycle()
+            self.assertEqual(adapter.calls,[('rotate',['chat'],'newly-saved')])
+            self.assertFalse(c.unresolved)
+
     def test_orca_detached_legacy_handoff_reports_review_not_allowance_wait(self):
         with self.environment('orca') as (c,accounts,adapter,root,cfg):
             weekly=dict(accounts.records[0],key='weekly',orca_id='native-weekly',label='Weekly')
