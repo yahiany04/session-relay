@@ -109,6 +109,11 @@ class Monitor(unittest.TestCase):
                 {'_started_turn_id':'old'},{'connected':False}):
             self.assertFalse(controller.orca_startup_superseded(operation,[dict(row,**changed)]),changed)
         self.assertFalse(controller.orca_startup_superseded(operation,[row,row]))
+        reopened=dict(row,tab_id='new-tab',leaf_id='new-leaf')
+        self.assertTrue(controller.orca_startup_superseded(operation,[reopened],{('new-pane','new-inc')}))
+        self.assertFalse(controller.orca_startup_superseded(operation,[reopened],
+            {('old-pane','old-inc'),('new-pane','new-inc')}))
+        self.assertFalse(controller.orca_startup_superseded(operation,[dict(reopened,worktree='other')],set()))
         with tempfile.TemporaryDirectory() as folder:
             root=pathlib.Path(folder);(root/'operations').mkdir();path=root/'operations/stale-startup.json'
             path.write_text(json.dumps(operation));accounts=Accounts()

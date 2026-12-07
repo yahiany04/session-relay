@@ -216,7 +216,7 @@ def orca_interrupt_superseded(operation, sessions):
     return True
 
 
-def orca_startup_superseded(operation, sessions):
+def orca_startup_superseded(operation, sessions, live_panes=None):
     """An attested newer turn in a replacement pane retires the old startup."""
     if operation.get('phase') not in ORCA_STARTUP_PHASES or not operation.get('orca_stop_receipts'):
         return False
@@ -232,10 +232,17 @@ def orca_startup_superseded(operation, sessions):
     row=rows[0]
     started=row.get('_turn_started_at_ms')
     previous=operation.get('updated_at')
+    same_layout=all(original.get(k) and row.get(k)==original[k] for k in ('tab_id','leaf_id'))
+    previous_panes=[(pane.get('terminal'),pane.get('incarnation')) for pane in (original,target)]
+    old_panes_gone=(live_panes is not None and all(
+        handle and incarnation and (handle,incarnation) not in live_panes
+        for handle,incarnation in previous_panes))
     return bool(
         row.get('connected') is True and row.get('supported') is True
         and not row.get('is_child') and not proxy_session(row)
-        and all(original.get(k) and row.get(k)==original[k] for k in ('worktree','tab_id','leaf_id','cwd'))
+        and all(original.get(k) and row.get(k)==original[k] for k in ('worktree','cwd'))
+        and (same_layout if live_panes is None else old_panes_gone
+            and (row.get('terminal'),row.get('incarnation')) in live_panes)
         and all(row.get(k) and row.get(k) not in (original.get(k),target.get(k))
                 for k in ('terminal','incarnation'))
         and isinstance(started,(int,float)) and isinstance(previous,(int,float)) and started>previous*1000
@@ -1108,7 +1115,8 @@ class Controller:
             safe=phase in ('prepare','desktop-recovery-context','orca-recovery-context')
             safe=safe or (app=='codex' and phase=='desktop-continuation-cancelled' and metadata.get('not_submitted') is True)
             orca_superseded=orca_interrupt_superseded(operation,discovered.get(app,[])) if app=='orca' else False
-            orca_new_owner=app=='orca' and orca_startup_superseded(operation,discovered.get(app,[]))
+            orca_new_owner=app=='orca' and orca_startup_superseded(operation,discovered.get(app,[]),
+                getattr(self.adapters.get(app),'live_panes',None))
             safe=safe or orca_superseded or orca_new_owner
             failed_after_send=(orca_continuation_failed(operation,discovered.get(app,[])) if app=='orca' else
                 desktop_continuation_failed(operation,discovered.get(app,[]),self.accounts.current_desktop_key())
@@ -1351,7 +1359,7 @@ class Controller:
                     operation['state']='reconciled-native-stop'
                 if orca_new_owner:
                     operation['state']='reconciled-new-orca-owner'
-                    operation['reconciliation']='A replacement pane started a newer turn in the original chat and layout.'
+                    operation['reconciliation']='A replacement pane started a newer turn in the original chat and workspace.'
                     reconciled_orca.update(operation['sessions'])
                     self.note('Orca: retired a stale handoff after verifying a newer turn in the replacement pane.')
                 if startup_failed:

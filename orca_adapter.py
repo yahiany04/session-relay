@@ -166,6 +166,7 @@ class OrcaAdapter:
         except (OSError, ValueError): self.bindings = {}
         self._catalog_cache = []
         self._catalog_checked = 0
+        self.live_panes = None
 
     def selectable_sessions(self, live_rows):
         # Saved history is display-only. Recovery still requires a verified live
@@ -205,6 +206,7 @@ class OrcaAdapter:
         return sorted(rows.values(),key=lambda r:(r['attached'],r['updated_at']),reverse=True)
 
     def discover(self):
+        self.live_panes = None
         try:
             snapshots = self.rpc.call('session.tabs.listAll')['snapshots']
             terminals = self.rpc.call('terminal.list', {'includeVisualLayouts': False, 'requireFreshPtyLiveness': True})['terminals']
@@ -334,6 +336,7 @@ class OrcaAdapter:
             except RpcError as exc:
                 if exc.code not in STALE_PANE_ERRORS:raise
             except (OSError,ValueError):continue
+        self.live_panes = frozenset((t.get('handle'),t.get('incarnationId')) for t in terminals)
         return found
 
     def get(self, session_id):
