@@ -2,7 +2,7 @@ from __future__ import annotations
 import json, os, pathlib, re, shutil, sqlite3, time, uuid
 from accounts import identity, protected_json, read_goal, transfer_goal, codex_binary, inherit_project_trust, database_connection, plain_path, codex_state_home, LOCALDATA, load_json, atomic_json
 from local_rpc import OrcaRpc, RpcError
-from windows_shutdown import find_shutdown_process, terminate_shutdown_process
+from windows_shutdown import find_shutdown_process, shutdown_process_exited, terminate_shutdown_process
 from transcript import read_transcript, resume_arguments, permission_policy_equal, powershell_quote
 from recovery_policy import proxy_session, recovery_error
 
@@ -355,7 +355,7 @@ class OrcaAdapter:
         if not write_accepted(result):
             raise RuntimeError('Orca did not confirm the local Enter write')
 
-    def wait_for_shell_exit(self, terminal, incarnation, sid, timeout=30):
+    def wait_for_shell_exit(self, terminal, incarnation, sid, timeout=30, *, shutdown_process=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(.5)
@@ -373,6 +373,12 @@ class OrcaAdapter:
                 agent_running=self.rpc.call('terminal.isRunningAgent',{'terminal':terminal,
                     'expectedIncarnationId':incarnation}).get('isRunningAgent')
             if shell_exit_confirmed(screen,sid,process,terminal,incarnation,agent_running=agent_running):return 'shell'
+            if (shutdown_process and process and process.get('foregroundExitWatched') is True
+                    and (process.get('foregroundProcessEvidence') or {}).get('reason')=='windows_ssh_foreground_unavailable'
+                    and shell_exit_confirmed(screen,sid) and shutdown_process_exited(shutdown_process)):
+                # Orca can keep the departed Codex marked as foreground on this
+                # transport. Confirm the original process exited independently.
+                return 'shell'
             # Some managed panes run Codex as the root process. Its exit footer
             # is then the last output and there will never be a PS prompt.
             try:
@@ -393,8 +399,7 @@ class OrcaAdapter:
         pane={'terminal':stop['terminal'],'expectedIncarnationId':stop['incarnation']}
         screen_args={**pane,'screen':True,'limit':3500}
         screen=self.rpc.call('terminal.read',screen_args)['terminal']
-        if not quit_footer_visible(screen,sid):
-            return False
+        if screen.get('source')!='screen' or screen.get('draft'):return False
         inspected=self.rpc.call('terminal.inspectProcess',{**pane,'scanChildProcesses':True})['process']
         evidence=inspected.get('foregroundProcessEvidence') or {}
         if (inspected.get('foregroundExitWatched') is not True
@@ -403,6 +408,14 @@ class OrcaAdapter:
                 or not isinstance(evidence.get('capturedAgeMs'),(int,float))
                 or not 0<=evidence['capturedAgeMs']<=2000):
             return False
+        detached_view=not quit_footer_visible(screen,sid)
+        if detached_view and not self.shutdown_footer_in_native_view(screen,sid,pane,operation,evidence):
+            return False
+        if detached_view:
+            owner=self.get(sid)
+            if (not owner or owner.get('waiting') or owner.get('terminal')!=stop['terminal']
+                    or owner.get('incarnation')!=stop['incarnation'] or owner.get('turn_id')!=stop['turn']):
+                return False
         native=self.rpc.call('terminal.agentStatus',pane).get('agentStatus') or {}
         if native.get('status')!='idle' or native.get('isRunningAgent') is not True:
             return False
@@ -411,10 +424,25 @@ class OrcaAdapter:
         if not process or process['started']>=int(quit_time*10_000_000)+116_444_736_000_000_000:
             return False
         self.verify_source_stop(original,stop)
-        if not quit_footer_visible(self.rpc.call('terminal.read',screen_args)['terminal'],sid):
+        final=self.rpc.call('terminal.read',screen_args)['terminal']
+        if not (self.shutdown_footer_in_native_view(final,sid,pane,operation,evidence) if detached_view
+                else quit_footer_visible(final,sid)):
             return False
         journal('quit-codex',{**metadata,'shutdown_process':process})
         return terminate_shutdown_process(process)
+
+    def shutdown_footer_in_native_view(self, screen, sid, pane, operation, evidence):
+        if (evidence.get('reason')!='windows_ssh_foreground_unavailable'
+                or not shell_exit_confirmed(screen,sid)):
+            return False
+        terminal=self.rpc.call('terminal.show',pane)['terminal']
+        last_output=terminal.get('lastOutputAt')
+        quit_at=operation.get('updated_at')
+        if (terminal.get('executionHostId')!='local' or not isinstance(last_output,(int,float))
+                or not isinstance(quit_at,(int,float)) or not 0<=last_output-quit_at*1000<=30_000):
+            return False
+        native=self.rpc.call('terminal.read',{**pane,'limit':3500})['terminal']
+        return quit_footer_visible(native,sid)
 
     def replace_exited_pane(self, original, fresh, target, destination, command, journal):
         if not all(original.get(k) for k in ('worktree','tab_id','leaf_id')):
@@ -592,9 +620,6 @@ class OrcaAdapter:
             if original.get('goal_status')=='active':
                 stop['pause_receipt']=self.pause_goal(original,journal)
                 journal('orca-stop-confirmed',stop)
-            if target.get('orca_id'):
-                journal('select-account',{'session':sid,'target':target['key']})
-                self.select_host_account(target['orca_id'])
             exited=self.quit_source(original,fresh,stop,journal)
             self.launch_destination(original,fresh,target,exited,journal)
             recovered.append(sid)
@@ -679,6 +704,8 @@ class OrcaAdapter:
         goal=read_goal(target_home,sid)
         if goal!=settled_goal or pause_receipt and not owned_goal_pause(pause_receipt,goal):
             raise RuntimeError('The Goal changed during the account handoff')
+        if target.get('orca_id') and not self.host_account_matches(target['orca_id']):
+            self.select_host_account(target['orca_id'])
         args = resume_arguments(original)
         # Using a shell command and an explicit home avoids an implicit default-account launch.
         command=('Set-Location -LiteralPath '+powershell_quote(original['cwd'])+' -ErrorAction Stop; '
@@ -893,7 +920,6 @@ class OrcaAdapter:
         if not original:return False
         if phase=='select-account':
             if not stop:return False
-            if target.get('orca_id'):self.select_host_account(target['orca_id'])
             phase='orca-stop-confirmed'
         if phase=='orca-awaiting-turn':
             source=self.get(sid)
@@ -951,13 +977,17 @@ class OrcaAdapter:
                 return False
             self.verify_source_stop(original,stop)
             try:
-                kind=self.wait_for_shell_exit(stop['terminal'],stop['incarnation'],sid,timeout=2)
+                kind=self.wait_for_shell_exit(stop['terminal'],stop['incarnation'],sid,timeout=2,
+                    shutdown_process=(operation.get('metadata') or {}).get('shutdown_process')
+                    or (previous_exit or {}).get('shutdown_process'))
             except OrcaExitUnverified:
                 if phase=='quit-codex':
                     self.close_stalled_quit(original,stop,operation,journal)
                 return False
             if previous_exit and previous_exit.get('exit_kind')!=kind:return False
             exited=dict(stop,exit_kind=kind)
+            shutdown_process=(operation.get('metadata') or {}).get('shutdown_process') or (previous_exit or {}).get('shutdown_process')
+            if shutdown_process:exited['shutdown_process']=shutdown_process
             if phase=='quit-codex':journal('orca-exit-confirmed',exited)
         elif phase in ORCA_STARTUP_PHASES:
             pane=operation.get('orca_target_panes',{}).get(sid)

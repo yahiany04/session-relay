@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.36
+
+- Finish the account switch after verifying the original Codex shutdown. On Windows, corroborate an exit footer with the original terminal's output and the exact process when Orca's foreground status is stale.
+- Select the destination account after the original Codex has exited, then launch the saved chat under that account.
+
 ## 1.0.35
 
 - Check the native turn when Orca still reports a depleted chat as working. Show the pending turn boundary when a destination already has allowance.

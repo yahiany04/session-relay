@@ -42,6 +42,15 @@ if ($parent.Name -notin @('powershell.exe','pwsh.exe') -or $parent.CreationDate 
 
 def terminate_shutdown_process(process):
     """Pin the Windows process handle and check its birth time before closing it."""
+    return _check_shutdown_process(process, terminate=True)
+
+
+def shutdown_process_exited(process):
+    """Check whether the exact process recorded in the quit receipt is gone."""
+    return _check_shutdown_process(process, terminate=False)
+
+
+def _check_shutdown_process(process, *, terminate):
     if os.name!='nt':
         return False
     from ctypes import wintypes
@@ -51,10 +60,13 @@ def terminate_shutdown_process(process):
     kernel.OpenProcess.restype=wintypes.HANDLE
     kernel.GetProcessTimes.argtypes=[wintypes.HANDLE]+[ctypes.POINTER(wintypes.FILETIME)]*4
     kernel.TerminateProcess.argtypes=[wintypes.HANDLE,wintypes.UINT]
+    kernel.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
+    kernel.WaitForSingleObject.restype=wintypes.DWORD
     kernel.CloseHandle.argtypes=[wintypes.HANDLE]
-    handle=kernel.OpenProcess(0x1001,False,process['pid'])
+    access=0x1001 if terminate else 0x101000
+    handle=kernel.OpenProcess(access,False,process['pid'])
     if not handle:
-        return False
+        return not terminate and ctypes.get_last_error()==87  # ERROR_INVALID_PARAMETER
     try:
         created,exited,kernel_time,user_time=(wintypes.FILETIME() for _ in range(4))
         if not kernel.GetProcessTimes(handle,ctypes.byref(created),ctypes.byref(exited),
@@ -62,6 +74,8 @@ def terminate_shutdown_process(process):
             return False
         started=(created.dwHighDateTime<<32)|created.dwLowDateTime
         # CIM timestamps have microsecond precision (10 Windows clock ticks).
-        return abs(started-process['started'])<10 and bool(kernel.TerminateProcess(handle,1))
+        matches=abs(started-process['started'])<10
+        if terminate:return matches and bool(kernel.TerminateProcess(handle,1))
+        return not matches or kernel.WaitForSingleObject(handle,0)==0
     finally:
         kernel.CloseHandle(handle)

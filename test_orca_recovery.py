@@ -178,6 +178,69 @@ class NativeFixture:
 
 
 class OrcaRecovery(unittest.TestCase):
+    def test_stalled_windows_quit_corroborates_the_disagreeing_terminal_views(self):
+        from unittest.mock import Mock
+
+        stop=dict(terminal='pane',incarnation='inc',turn='old')
+        original=dict(stop,id='chat',turn_id='old')
+        operation=dict(updated_at=100,metadata={'session':'chat','terminal':'pane'})
+        footer=['Token usage: total=123','To continue this session, run:',
+            'codex resume chat','Or run codex resume and select Chat.']
+        screen={'source':'screen','tail':footer+['PS C:\\repo> codex resume','PS C:\\repo>']}
+        terminal={'executionHostId':'local','lastOutputAt':100200}
+        evidence={'ptyId':'pane','ptyIncarnationId':'inc','capturedAgeMs':200,
+            'reason':'windows_ssh_foreground_unavailable'}
+        native={'source':'screen','tail':footer}
+        def call(method,params):
+            self.assertEqual(params['expectedIncarnationId'],'inc')
+            if method=='terminal.read':return {'terminal':screen if params.get('screen') else native}
+            if method=='terminal.show':return {'terminal':terminal}
+            if method=='terminal.agentStatus':return {'agentStatus':{'status':'idle','isRunningAgent':True}}
+            if method=='terminal.inspectProcess':return {'process':{'foregroundProcess':'codex',
+                'foregroundExitWatched':True,'foregroundProcessEvidence':evidence}}
+            self.fail(method)
+        rpc=Mock();rpc.call.side_effect=call
+        adapter=module.OrcaAdapter(object(),rpc)
+        adapter.verify_source_stop=Mock();adapter.get=Mock(return_value=original)
+        process={'pid':123,'started':116_444_736_900_000_000}
+        journal=Mock()
+        with patch.object(module.time,'time',return_value=150), \
+                patch.object(module,'find_shutdown_process',return_value=process), \
+                patch.object(module,'terminate_shutdown_process',return_value=True) as terminate:
+            for obj,key,value in ((terminal,'lastOutputAt',99999),(terminal,'executionHostId','remote'),
+                    (native,'tail',footer+['new output']),(screen,'draft','unsubmitted'),
+                    (original,'turn_id','another-turn')):
+                with self.subTest(key=key),patch.dict(obj,{key:value}):
+                    self.assertFalse(adapter.close_stalled_quit(original,stop,operation,journal))
+            terminate.assert_not_called()
+            self.assertTrue(adapter.close_stalled_quit(original,stop,operation,journal))
+            terminate.assert_called_once_with(process)
+            self.assertEqual(journal.call_args.args[1]['shutdown_process'],process)
+
+    def test_windows_stale_foreground_needs_verified_exit_of_recorded_process(self):
+        from unittest.mock import Mock
+
+        rpc=Mock()
+        def call(method,params):
+            if method=='terminal.read':return {'terminal':{'source':'screen',
+                'tail':['codex resume chat','PS C:\\repo>']}}
+            if method=='terminal.inspectProcess':return {'process':{'foregroundProcess':'codex',
+                'childProcessEvidence':'children','foregroundExitWatched':True,
+                'foregroundProcessEvidence':{'reason':'windows_ssh_foreground_unavailable'}}}
+            if method=='terminal.isRunningAgent':return {'isRunningAgent':True}
+            if method=='terminal.wait':raise module.RpcError('timeout','Terminal is still open')
+            self.fail(method)
+        rpc.call.side_effect=call
+        adapter=module.OrcaAdapter(object(),rpc)
+        clock=itertools.count()
+        receipt={'pid':123,'started':456}
+        with patch.object(module.time,'sleep'),patch.object(module.time,'monotonic',side_effect=clock.__next__), \
+                patch.object(module,'shutdown_process_exited',return_value=False) as exited:
+            with self.assertRaises(module.OrcaExitUnverified):
+                adapter.wait_for_shell_exit('pane','inc','chat',timeout=3,shutdown_process=receipt)
+            exited.return_value=True
+            self.assertEqual(adapter.wait_for_shell_exit('pane','inc','chat',timeout=3,shutdown_process=receipt),'shell')
+
     def test_quit_waits_for_the_composer_without_recording_a_write(self):
         from unittest.mock import Mock
 
