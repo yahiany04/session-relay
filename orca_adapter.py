@@ -20,7 +20,7 @@ class OrcaHandoffSuperseded(RuntimeError):
     pass
 
 
-class OrcaExitUnverified(RuntimeError):
+class OrcaExitUnverified(OrcaHandoffPending):
     pass
 
 
@@ -381,7 +381,7 @@ class OrcaAdapter:
                 if exited_pane(wait,terminal):return 'exited'
             except RpcError as exc:
                 if exc.code not in ('method_not_found','rpc_method_not_found','unsupported_method','timeout'):raise
-        raise OrcaExitUnverified('Codex exit was not verified in the original PowerShell pane')
+        raise OrcaExitUnverified('Waiting for the original Codex process to exit')
 
     def close_stalled_quit(self, original, stop, operation, journal):
         """Finish an already requested quit only with fresh, exact shutdown evidence."""
@@ -593,7 +593,7 @@ class OrcaAdapter:
                 stop['pause_receipt']=self.pause_goal(original,journal)
                 journal('orca-stop-confirmed',stop)
             if target.get('orca_id'):
-                journal('select-account',{'target':target['key']})
+                journal('select-account',{'session':sid,'target':target['key']})
                 self.select_host_account(target['orca_id'])
             exited=self.quit_source(original,fresh,stop,journal)
             self.launch_destination(original,fresh,target,exited,journal)
@@ -634,19 +634,22 @@ class OrcaAdapter:
     def quit_source(self, original, fresh, stop, journal):
         self.verify_source_stop(original,stop)
         sid=original['id']
-        journal('quit-codex', {'session': sid, 'terminal': fresh['terminal']})
+        metadata={'session':sid,'terminal':fresh['terminal']}
         if fresh.get('_exited_pane'):
             exit_kind='exited'
         else:
-            screen = self.rpc.call('terminal.read', {'terminal':fresh['terminal'], 'screen':True, 'limit':2000})['terminal']
-            if quota_reminder(screen):
+            screen_args={'terminal':fresh['terminal'],'expectedIncarnationId':fresh['incarnation'],
+                'screen':True,'limit':2500}
+            screen=self.rpc.call('terminal.read',screen_args)['terminal']
+            if screen.get('source')=='screen' and not screen.get('draft') and quota_reminder(screen):
                 self.rpc.call('terminal.send', {'terminal':fresh['terminal'], 'expectedIncarnationId':fresh['incarnation'],
                     'text':'\x1b', 'requireWriteSettlement':True, 'client':{'id':'session-relay','type':'desktop'}})
                 time.sleep(.5)
-                screen = self.rpc.call('terminal.read', {'terminal':fresh['terminal'], 'screen':True, 'limit':2000})['terminal']
-                if 'esc back' in '\n'.join(screen.get('tail', [])):
-                    raise RuntimeError('Could not dismiss the quota reminder without changing the model')
+                screen=self.rpc.call('terminal.read',screen_args)['terminal']
+            if not idle_tui(screen) or 'esc back' in '\n'.join(screen.get('tail',[])).lower():
+                raise OrcaHandoffPending('Waiting for an empty Codex prompt before switching accounts')
             self.verify_source_stop(original,stop)
+            journal('quit-codex',metadata)
             self.submit_local(fresh['terminal'], fresh['incarnation'], '/quit')
             exit_kind=self.wait_for_shell_exit(fresh['terminal'],fresh['incarnation'],sid)
         exited=dict(stop,exit_kind=exit_kind)
@@ -883,6 +886,8 @@ class OrcaAdapter:
     def reconcile_handoff(self, operation, target, journal):
         phase=operation['phase']
         sid=operation['metadata'].get('session')
+        if phase=='select-account' and not sid and len(operation.get('sessions',[]))==1:
+            sid=operation['sessions'][0]
         original=operation.get('orca_recovery_context',{}).get(sid)
         stop=operation.get('orca_stop_receipts',{}).get(sid)
         if not original:return False

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.34
+
+- Recover monitoring after a stalled Orca shutdown when a replacement pane starts a newer turn with the same chat and Goal. Require a verified destination pane before recording a successful switch.
+- Wait for a clear Codex prompt before submitting Quit and reconcile delayed exits without repeating the command.
+- Continue a pending return from weekly fallback when the current turn finishes and five-hour allowance is available.
+- Back off incompatible Desktop ownership checks while Orca continues to use the saved Desktop login for account selection.
+
 ## 1.0.33
 
 - Retire old handoffs after verifying that a replacement Orca pane has started newer work in the same chat and workspace.

@@ -12,7 +12,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.33'
+VERSION = '1.0.34'
 
 def config():
     try: return load_json(CONFIG)
@@ -131,6 +131,10 @@ def orca_recovery_confirmed(operation, sessions):
         before=operation.get('orca_recovery_context',{}).get(sid,{})
         if len(rows)!=1:return False
         row=rows[0]
+        if operation.get('orca_stop_receipts'):
+            pane=operation.get('orca_target_panes',{}).get(sid,{})
+            if not all(pane.get(k) and row.get(k)==pane[k] for k in ('terminal','incarnation')):
+                return False
         goal=row.get('_goal')
         before_goal=operation.get('orca_destination_goals',{}).get(sid,before.get('_goal'))
         if (row.get('account_key')!=operation.get('target') or row.get('status') not in ('running','idle')
@@ -216,9 +220,14 @@ def orca_interrupt_superseded(operation, sessions):
     return True
 
 
-def orca_startup_superseded(operation, sessions, live_panes=None):
-    """An attested newer turn in a replacement pane retires the old startup."""
-    if operation.get('phase') not in ORCA_STARTUP_PHASES or not operation.get('orca_stop_receipts'):
+ORCA_EXIT_PHASES = ('quit-codex','orca-exit-confirmed','preserve-session')
+
+
+def orca_handoff_superseded(operation, sessions, live_panes=None):
+    """An attested newer turn in a replacement pane retires the abandoned handoff."""
+    phase=operation.get('phase')
+    exiting=phase in ORCA_EXIT_PHASES
+    if phase not in ORCA_STARTUP_PHASES and not exiting:
         return False
     ids=operation.get('sessions',[])
     if len(ids)!=1:
@@ -226,14 +235,22 @@ def orca_startup_superseded(operation, sessions, live_panes=None):
     sid=ids[0]
     rows=[row for row in sessions if row['id']==sid]
     original=operation.get('orca_recovery_context',{}).get(sid,{})
-    target=operation.get('orca_target_panes',{}).get(sid,{})
-    if len(rows)!=1 or not original.get('terminal') or not target.get('terminal'):
+    stop=operation.get('orca_stop_receipts',{}).get(sid)
+    target=operation.get('orca_target_panes',{}).get(sid)
+    if len(rows)!=1 or not stop or not original.get('terminal') or (not exiting and not target):
         return False
     row=rows[0]
+    if exiting and (live_panes is None or not all(stop.get(k)==original.get(k) and stop.get(k)
+                    for k in ('terminal','incarnation')) or stop.get('turn')!=original.get('turn_id')
+            or row.get('waiting') or row.get('status') not in ('running','idle','failed')
+            or row.get('status')=='failed' and (row.get('_screen_quota') or not recovery_error(row.get('error_kind')))
+            or row.get('goal_status') not in (None,'active','usage_limited')
+            or not goal_progress_preserved(original.get('_goal'),row.get('_goal'))):
+        return False
     started=row.get('_turn_started_at_ms')
     previous=operation.get('updated_at')
     same_layout=all(original.get(k) and row.get(k)==original[k] for k in ('tab_id','leaf_id'))
-    previous_panes=[(pane.get('terminal'),pane.get('incarnation')) for pane in (original,target)]
+    previous_panes=[(pane.get('terminal'),pane.get('incarnation')) for pane in (original,target) if pane]
     old_panes_gone=(live_panes is not None and all(
         handle and incarnation and (handle,incarnation) not in live_panes
         for handle,incarnation in previous_panes))
@@ -243,7 +260,7 @@ def orca_startup_superseded(operation, sessions, live_panes=None):
         and all(original.get(k) and row.get(k)==original[k] for k in ('worktree','cwd'))
         and (same_layout if live_panes is None else old_panes_gone
             and (row.get('terminal'),row.get('incarnation')) in live_panes)
-        and all(row.get(k) and row.get(k) not in (original.get(k),target.get(k))
+        and all(row.get(k) and row.get(k) not in (original.get(k),(target or {}).get(k))
                 for k in ('terminal','incarnation'))
         and isinstance(started,(int,float)) and isinstance(previous,(int,float)) and started>previous*1000
         and row.get('_started_turn_id')==row.get('turn_id')
@@ -740,6 +757,7 @@ class Controller:
         self._health_stop = threading.Event()
         self._published_discovered = None
         self._published_messages = {}
+        self.desktop_ownership_retry_at = 0
         for file in list((LOCALDATA / 'operations').glob('*.json')) + [JOURNAL]:
             try:
                 previous = load_json(file)
@@ -1115,7 +1133,7 @@ class Controller:
             safe=phase in ('prepare','desktop-recovery-context','orca-recovery-context')
             safe=safe or (app=='codex' and phase=='desktop-continuation-cancelled' and metadata.get('not_submitted') is True)
             orca_superseded=orca_interrupt_superseded(operation,discovered.get(app,[])) if app=='orca' else False
-            orca_new_owner=app=='orca' and orca_startup_superseded(operation,discovered.get(app,[]),
+            orca_new_owner=app=='orca' and orca_handoff_superseded(operation,discovered.get(app,[]),
                 getattr(self.adapters.get(app),'live_panes',None))
             safe=safe or orca_superseded or orca_new_owner
             failed_after_send=(orca_continuation_failed(operation,discovered.get(app,[])) if app=='orca' else
@@ -1245,31 +1263,32 @@ class Controller:
                         and len(operation.get('sessions',[]))==1
                         and set(operation['sessions'])<=set(setting.get('sessions',[]))
                 and phase in ('orca-goal-paused','orca-goal-pause-intent','orca-awaiting-turn','orca-stop-confirmed',
-                    'select-account','quit-codex','orca-exit-confirmed','preserve-session',*ORCA_STARTUP_PHASES)):
+                    'select-account',*ORCA_EXIT_PHASES,*ORCA_STARTUP_PHASES)):
                     self.keep_awake=True
                     quota=self.accounts.probe(target,home=target.get('orca_home'))
                     current_source=next((r for r in discovered.get(app,[]) if r['id']==operation['sessions'][0]),None)
                     settling=phase in ORCA_STARTUP_PHASES
-                    post_quit=phase in ('quit-codex','orca-exit-confirmed','preserve-session')
+                    post_quit=phase in ORCA_EXIT_PHASES
                     outgoing=self.accounts.find(operation.get('outgoing'))
                     source_context=(operation.get('orca_recovery_context') or {}).get(operation['sessions'][0],{})
-                    outgoing_quota=(self.accounts.probe(outgoing,force=True,
+                    outgoing_quota=(self.accounts.probe(outgoing,
                         home=source_context.get('home') or current_source.get('home'))
                         if outgoing and current_source and not (settling or post_quit) else {})
-                    native_failure=bool(current_source and current_source.get('status')=='failed'
-                        and current_source.get('error_kind')=='quota' and not current_source.get('_screen_quota'))
+                    weekly_return=(operation.get('returning_from_weekly') and weekly_fallback(outgoing_quota)
+                        and not weekly_fallback(quota))
+                    source_recoverable=(current_source and current_source.get('status')!='running'
+                        and (needs_switch(current_source,outgoing_quota,0) or depleted(outgoing_quota,0)))
                     quota_ok=available(quota,0) or phase in ('send-continuation','continuation-accepted')
                     if post_quit and any(
                             row['id']==operation['sessions'][0] and (
-                                row.get('status')=='running' or row.get('waiting')
+                                row.get('waiting') or row.get('status')=='running' and
+                                row.get('turn_id')!=source_context.get('turn_id')
                                 or any(row.get(key)!=source_context.get(key) for key in ('terminal','incarnation')))
                             for row in discovered.get(app,[])):
                         continue
                     # /quit removes the live owner. The adapter independently
                     # verifies the original turn, Goal and pane before startup.
-                    if (quota_ok and (post_quit or settling or current_source
-                            and current_source.get('status')!='running'
-                            and (native_failure or depleted(outgoing_quota,0)))):
+                    if quota_ok and (post_quit or settling or weekly_return or source_recoverable):
                         live_setting=config().get(app,{})
                         if not live_setting.get('enabled') or not set(operation['sessions'])<=set(live_setting.get('sessions',[])):
                             continue
@@ -1286,13 +1305,18 @@ class Controller:
                             safe=True
                             operation['reconciliation']=str(exc)
                             self.note(str(exc))
+                        except OrcaHandoffPending as exc:
+                            messages[app]=str(exc)
+                            if operation.get('state')!='waiting':
+                                operation['state']='waiting'
+                                self.save_journal()
                         except Exception as exc:
                             reason=str(exc)[:180]
                             if isinstance(exc,RpcError) and exc.code in STALE_PANE_ERRORS:
                                 reason='The recorded Orca pane is gone; waiting for verified newer work to clear its handoff'
                             if self.attention.get(app)!=reason:self.diagnose(self.stage,exc)
                             self.attention[app]=reason
-                            if operation.get('state')=='in-progress':
+                            if operation.get('state')!='needs-attention':
                                 operation['state']='needs-attention'
                                 self.save_journal()
                     elif current_source is None:
@@ -1410,7 +1434,8 @@ class Controller:
                 messages[app] = 'Select chats before enabling automation'; continue
             if not sessions:
                 messages[app] = messages[app] if messages.get(app,'').startswith(('Waiting for allowance',
-                    'Waiting for an available','Waiting for the current Orca')) else (
+                    'Waiting for an available','Waiting for the current Orca','Waiting for an empty Codex',
+                    'Waiting for the original Codex','Waiting to verify the reopened Orca')) else (
                     'Selected chats need handoff recovery review' if blocked & selected else
                     'Reopening selected chats; retrying every minute.' if app=='codex' and reattaching else
                     'Waiting for selected chats to attach; check their panes for an exit or ownership conflict'); continue
@@ -1467,20 +1492,31 @@ class Controller:
                         s.get('status')=='interrupted' and recoverable_goal(s,False) and
                         getattr(adapter,'recovery_receipts',{}).get(s['id'])==(s.get('turn_id'),s.get('_settings_fingerprint'))
                         for s in affected))
-                try:
-                    self.stage='checking '+other+' account ownership'
-                    other_sessions = self.adapters[other].discover()
-                    reserved = {s.get('account_key') for s in other_sessions if s.get('account_key')}
-                    uncertain={key for s in other_sessions for key in s.get('reserved_keys',[]) if key}
-                    reserved.update(uncertain)
-                    if other == 'codex': reserved.add(self.accounts.current_desktop_key())
-                except Exception as exc:
-                    self.diagnose(self.stage,exc)
-                    # A stopped Desktop still has a known saved login; reserve it conservatively.
-                    if other == 'codex': reserved = {self.accounts.current_desktop_key()};uncertain=set()
-                    else:
-                        messages[app] = 'Waiting until the Orca account can be checked'
-                        continue
+                uncertain=set()
+                if other=='codex' and time.monotonic()<self.desktop_ownership_retry_at:
+                    reserved={self.accounts.current_desktop_key()}
+                else:
+                    try:
+                        self.stage='checking '+other+' account ownership'
+                        other_sessions=self.adapters[other].discover()
+                        reserved={s.get('account_key') for s in other_sessions if s.get('account_key')}
+                        uncertain={key for s in other_sessions for key in s.get('reserved_keys',[]) if key}
+                        reserved.update(uncertain)
+                        if other=='codex':
+                            self.desktop_ownership_retry_at=0
+                            reserved.add(self.accounts.current_desktop_key())
+                    except Exception as exc:
+                        if other!='codex':
+                            self.diagnose(self.stage,exc)
+                            messages[app]='Waiting until the Orca account can be checked'
+                            continue
+                        from desktop_adapter import DesktopProtocolError
+                        if isinstance(exc,DesktopProtocolError):
+                            if not self.desktop_ownership_retry_at:
+                                self.note('Codex Desktop ownership is unavailable. Orca is using the saved Desktop login to check for shared usage.')
+                            self.desktop_ownership_retry_at=time.monotonic()+ACCOUNT_REFRESH_SECONDS
+                        else:self.diagnose(self.stage,exc)
+                        reserved={self.accounts.current_desktop_key()}
                 messages[app] = 'Checking available saved accounts'
                 self.publish(discovered, messages)
                 self.stage='checking available saved accounts'
@@ -1546,6 +1582,7 @@ class Controller:
                 self.journal = {'id': uuid.uuid4().hex, 'state': 'in-progress', 'app': app,
                     'sessions': ids, 'outgoing': outgoing, 'target': target['key'], 'phase': 'prepare', 'updated_at': time.time(),
                     'originals':{s['id']:{'terminal':s.get('terminal'),'turn':s.get('turn_id')} for s in affected}}
+                if returning and app=='orca':self.journal['returning_from_weekly']=True
                 if app=='codex':
                     self.journal['requested_sessions']=list(requested_ids)
                     self.journal['preserved_sessions']=[sid for sid in ids if sid not in requested_ids]
@@ -1593,7 +1630,7 @@ class Controller:
         for app in self.adapters:
             if app!='orca':continue
             selected=set(config().get(app,{}).get('sessions',[]))
-            needs_review={sid for op in self.unresolved if op.get('app')==app
+            needs_review={sid for op in self.unresolved if op.get('app')==app and op.get('state')!='waiting'
                 for sid in op.get('sessions',[]) if sid in selected and sid not in op.get('recovered_sessions',[])}
             if needs_review:
                 message=messages.get(app,'')

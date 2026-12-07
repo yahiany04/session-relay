@@ -193,6 +193,40 @@ class QuotaLoop(unittest.TestCase):
             c.cycle()
             self.assertEqual(len(adapter.calls),1)
 
+    def test_orca_reconciles_a_weekly_return_when_the_healthy_turn_settles(self):
+        with self.environment('orca') as (c,accounts,adapter,root,_cfg):
+            first=accounts.records[0]
+            accounts.records.append(dict(first,key='five-hour',orca_id='native-five'))
+            accounts.find=lambda key:next((r for r in accounts.records if r['key']==key),None)
+            accounts.quotas['only']=dict(accounts.quota(None,100),weekly_only=True)
+            accounts.quotas['five-hour']=accounts.quota(0,100)
+            row=adapter.rows[0]
+            row.update(status='running',error_kind=None,goal_status='active')
+            rotate=adapter.rotate
+            def wait_for_turn(ids,target,journal):
+                journal('orca-recovery-context',{'context':{'chat':dict(row)}})
+                journal('orca-awaiting-turn',{'session':'chat','turn':row['turn_id']})
+                raise orca_adapter.OrcaHandoffPending('Waiting for the current turn')
+            def reconcile(operation,target,journal):
+                self.assertTrue(operation['returning_from_weekly'])
+                if row['status']=='running':return False
+                rotate(['chat'],target,journal)
+                return True
+            adapter.rotate=wait_for_turn
+            adapter.reconcile_handoff=reconcile
+            c.cycle()
+            self.assertFalse(c.unresolved)
+            accounts.quotas['five-hour']=accounts.quota(100,200)
+            c.cycle()
+            self.assertEqual(c.unresolved[0]['phase'],'orca-awaiting-turn')
+            c.cycle()
+            self.assertEqual(adapter.calls,[])
+            row['status']='idle'
+            c.cycle()
+            self.assertEqual(adapter.calls,[('rotate',['chat'],'five-hour')])
+            self.assertFalse(c.unresolved)
+            self.assertEqual(json.loads((root/'journal.json').read_text())['state'],'complete')
+
     def test_orca_detached_legacy_handoff_reports_review_not_allowance_wait(self):
         with self.environment('orca') as (c,accounts,adapter,root,cfg):
             weekly=dict(accounts.records[0],key='weekly',orca_id='native-weekly',label='Weekly')

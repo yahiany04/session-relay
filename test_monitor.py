@@ -103,17 +103,17 @@ class Monitor(unittest.TestCase):
         row=dict(original,terminal='new-pane',incarnation='new-inc',status='idle',goal_status='blocked',
             _goal={'goal_id':'new-goal'},turn_id='new-turn',_started_turn_id='new-turn',
             _context_turn_id='new-turn',_turn_started_at_ms=1000001,connected=True,supported=True)
-        self.assertTrue(controller.orca_startup_superseded(operation,[row]))
+        self.assertTrue(controller.orca_handoff_superseded(operation,[row]))
         for changed in ({'_turn_started_at_ms':1000000},{'incarnation':'old-inc'},
                 {'terminal':'old-pane'},{'leaf_id':'elsewhere'},{'model':'other'},
                 {'_started_turn_id':'old'},{'connected':False}):
-            self.assertFalse(controller.orca_startup_superseded(operation,[dict(row,**changed)]),changed)
-        self.assertFalse(controller.orca_startup_superseded(operation,[row,row]))
+            self.assertFalse(controller.orca_handoff_superseded(operation,[dict(row,**changed)]),changed)
+        self.assertFalse(controller.orca_handoff_superseded(operation,[row,row]))
         reopened=dict(row,tab_id='new-tab',leaf_id='new-leaf')
-        self.assertTrue(controller.orca_startup_superseded(operation,[reopened],{('new-pane','new-inc')}))
-        self.assertFalse(controller.orca_startup_superseded(operation,[reopened],
+        self.assertTrue(controller.orca_handoff_superseded(operation,[reopened],{('new-pane','new-inc')}))
+        self.assertFalse(controller.orca_handoff_superseded(operation,[reopened],
             {('old-pane','old-inc'),('new-pane','new-inc')}))
-        self.assertFalse(controller.orca_startup_superseded(operation,[dict(reopened,worktree='other')],set()))
+        self.assertFalse(controller.orca_handoff_superseded(operation,[dict(reopened,worktree='other')],set()))
         with tempfile.TemporaryDirectory() as folder:
             root=pathlib.Path(folder);(root/'operations').mkdir();path=root/'operations/stale-startup.json'
             path.write_text(json.dumps(operation));accounts=Accounts()
@@ -126,6 +126,44 @@ class Monitor(unittest.TestCase):
                     self.assertFalse(c.unresolved)
                     self.assertEqual(json.loads(path.read_text())['state'],'reconciled-new-orca-owner')
                     self.assertEqual(row['_goal']['goal_id'],'new-goal')
+                finally:c.refresh_pool.shutdown(wait=True)
+
+    def test_quit_phase_retires_only_after_attesting_the_replacement_turn(self):
+        goal={'goal_id':'existing','status':'usage_limited','tokens_used':10,'time_used_seconds':2}
+        original=dict(id='chat',turn_id='old',model='model',effort='high',worktree='work',
+            tab_id='tab',leaf_id='leaf',cwd='workspace',terminal='old-pane',incarnation='old-inc',
+            approval_policy='never',sandbox_policy={'type':'danger-full-access'},_goal=goal)
+        stop=dict(turn='old',terminal='old-pane',incarnation='old-inc',status='idle',pause_receipt=None)
+        operation=dict(id='old-quit',app='orca',state='needs-attention',phase='quit-codex',
+            sessions=['chat'],outgoing='active',target='other',updated_at=1000,
+            orca_stop_receipts={'chat':stop},orca_recovery_context={'chat':original})
+        row=dict(original,terminal='new-pane',incarnation='new-inc',account_key='active',
+            status='running',goal_status='active',_goal=dict(goal,status='active',tokens_used=11),
+            turn_id='new-turn',_started_turn_id='new-turn',_context_turn_id='new-turn',
+            _turn_started_at_ms=1000001,connected=True,supported=True)
+        live_panes={('new-pane','new-inc')}
+        self.assertTrue(controller.orca_handoff_superseded(operation,[row],live_panes))
+        self.assertFalse(controller.orca_handoff_superseded(operation,[row],live_panes|{('old-pane','old-inc')}))
+        self.assertFalse(controller.orca_handoff_superseded(operation,[row],set()))
+        for change in ({'waiting':True},{'status':'interrupted'},{'goal_status':'paused'},
+                {'_goal':dict(goal,goal_id='other')},{'_turn_started_at_ms':1000000}):
+            self.assertFalse(controller.orca_handoff_superseded(operation,[dict(row,**change)],live_panes),change)
+        self.assertFalse(controller.orca_recovery_confirmed(operation,[dict(row,account_key='other')]))
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder);(root/'operations').mkdir();path=root/'operations/old-quit.json'
+            path.write_text(json.dumps(operation))
+            cfg={'orca':{'enabled':True,'sessions':['chat']},'codex':{'enabled':False}}
+            adapter=Adapter([row]);adapter.live_panes=live_panes
+            with patch.object(controller,'LOCALDATA',root),patch.object(controller,'STATUS',root/'status.json'),patch.object(controller,'JOURNAL',root/'journal.json'),patch.object(controller,'config',return_value=cfg),patch.object(controller.Controller,'refresh_accounts',return_value=None):
+                c=controller.Controller(Accounts(),{'orca':adapter,'codex':Adapter([])})
+                try:
+                    c.cycle()
+                    self.assertFalse(c.unresolved)
+                    self.assertNotIn('recovered_sessions',json.loads(path.read_text()))
+                    self.assertEqual(json.loads(path.read_text())['state'],'reconciled-new-orca-owner')
+                    c.cycle()
+                    self.assertEqual(json.loads((root/'status.json').read_text())['messages']['orca'],
+                        'Monitoring 1 selected chat(s)')
                 finally:c.refresh_pool.shutdown(wait=True)
 
     def test_missing_selected_owner_reopens_once_per_minute_across_restart(self):

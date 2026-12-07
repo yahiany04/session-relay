@@ -178,6 +178,22 @@ class NativeFixture:
 
 
 class OrcaRecovery(unittest.TestCase):
+    def test_quit_waits_for_the_composer_without_recording_a_write(self):
+        from unittest.mock import Mock
+
+        rpc=Mock()
+        rpc.call.return_value={'terminal':{'source':'screen',
+            'tail':['\u203a Ask Codex','Resume paused goal?','enter select · esc back']}}
+        adapter=module.OrcaAdapter(object(),rpc)
+        adapter.verify_source_stop=Mock()
+        original={'id':'chat','terminal':'pane','incarnation':'inc'}
+        journal=Mock()
+        with self.assertRaises(module.OrcaHandoffPending):
+            adapter.quit_source(original,original,{},journal)
+        rpc.call.assert_called_once_with('terminal.read',{'terminal':'pane',
+            'expectedIncarnationId':'inc','screen':True,'limit':2500})
+        journal.assert_not_called()
+
     def test_stalled_quit_closes_only_the_proven_original_process_once(self):
         sid='chat'
         stop={'terminal':'pane','incarnation':'inc'}
