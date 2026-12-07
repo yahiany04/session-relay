@@ -6,6 +6,12 @@ from windows_shutdown import find_shutdown_process, terminate_shutdown_process
 from transcript import read_transcript, resume_arguments, permission_policy_equal, powershell_quote
 from recovery_policy import proxy_session, recovery_error
 
+ORCA_STARTUP_PHASES = (
+    'resume-process', 'resume-process-created', 'verify-account', 'verify-account-intent',
+    'verify-account-sent', 'orca-destination-verified', 'send-continuation', 'continuation-accepted',
+)
+STALE_PANE_ERRORS = ('terminal_handle_stale', 'terminal_not_found', 'pty_incarnation_mismatch')
+
 class OrcaHandoffPending(RuntimeError):
     pass
 
@@ -230,7 +236,12 @@ class OrcaAdapter:
                 state = agent.get('state')
                 screen={}
                 if terminal.get('handle') and state in ('working','running','idle','done','error'):
-                    screen=self.rpc.call('terminal.read', {'terminal':terminal['handle'],'screen':True,'limit':2500})['terminal']
+                    try:
+                        screen=self.rpc.call('terminal.read', {'terminal':terminal['handle'],
+                            'expectedIncarnationId':terminal.get('incarnationId'),'screen':True,'limit':2500})['terminal']
+                    except RpcError as exc:
+                        if exc.code not in STALE_PANE_ERRORS:raise
+                        continue  # A stale tab cannot attest to live ownership.
                 waiting = state in ('waiting', 'permission', 'asking', 'approval', 'needs-input')
                 if state in ('working', 'running') and info['status'] not in ('interrupted','failed'): info['status'] = 'running'
                 if state in ('idle', 'done') and info['status'] == 'running': info['status'] = 'idle'
@@ -320,6 +331,8 @@ class OrcaAdapter:
                     connected=bool(terminal.get('connected')),supported=True,agent_state=state,
                     _goal=goal)
                 found.append(info)
+            except RpcError as exc:
+                if exc.code not in STALE_PANE_ERRORS:raise
             except (OSError,ValueError):continue
         return found
 
@@ -681,13 +694,13 @@ class OrcaAdapter:
         sid=original['id']
         target_home=pathlib.Path(target['orca_home'])
         handle=fresh['terminal']
+        pane={'terminal':handle,'expectedIncarnationId':fresh['incarnation']}
         deadline = time.monotonic() + 35
         earliest_ready = time.monotonic() + 2
-        replacement = None
         while time.monotonic() < deadline:
             time.sleep(.7)
-            running = self.rpc.call('terminal.isRunningAgent', {'terminal': handle}).get('isRunningAgent')
-            screen = self.rpc.call('terminal.read', {'terminal': handle, 'screen': True, 'limit': 6000})['terminal']
+            running = self.rpc.call('terminal.isRunningAgent', pane).get('isRunningAgent')
+            screen = self.rpc.call('terminal.read', {**pane, 'screen': True, 'limit': 6000})['terminal']
             text = '\n'.join(screen.get('tail', []))
             if 'conversation is open in another app' in text.lower(): raise RuntimeError('The original chat is already running in another process')
             if time.monotonic() >= earliest_ready and running and ('Ask Codex' in text or 'Working' in text): break
@@ -709,7 +722,7 @@ class OrcaAdapter:
             elif same_login:
                 account_verification='same-login'
             else:
-                observed=self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
+                observed=self.rpc.call('terminal.agentStatus',pane).get('agentStatus') or {}
                 observed_status=observed.get('status') or observed
                 observed_state=observed_status if isinstance(observed_status,str) else observed_status.get('state')
                 if observed_state in ('working','running'):
@@ -718,6 +731,8 @@ class OrcaAdapter:
                 # pane with a local command only when it is not running a turn.
                 request_id=getattr(self,'_status_request_id',None) or str(uuid.uuid4())
                 if not getattr(self,'_status_already_sent',False):
+                    if observed_state not in ('idle','done') or not idle_tui(screen):
+                        raise RuntimeError('The destination is not at an empty Codex prompt for account verification')
                     journal('verify-account-intent', {'session': sid, 'target': target['key'],
                         'request_id':request_id})
                     result=self.rpc.call('terminal.send',{'terminal':handle,'expectedIncarnationId':fresh['incarnation'],
@@ -746,7 +761,7 @@ class OrcaAdapter:
         actual=identity(protected_json(target_home/'auth.json'))
         if not actual or actual['key']!=target['key']:
             raise RuntimeError('The resumed account did not match the destination login')
-        observed = self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
+        observed = self.rpc.call('terminal.agentStatus',pane).get('agentStatus') or {}
         self.bindings[sid] = {'terminal': handle, 'incarnation': fresh['incarnation'], 'verified_at':time.time(), 'observed_at':observed.get('updatedAt') or 0,
             'key': target['key'], 'home': str(target_home), 'path': str(destination),'source_path':original['path'],
             'status_verified':account_verification=='local-status','account_verification':account_verification}
@@ -809,7 +824,8 @@ class OrcaAdapter:
                 or (replacement.get('turn_id') and replacement.get('turn_id')!=original_turn)):
             replacement=self.wait_for_resumed_context(original,destination,original_turn)
         else:
-            observed = self.rpc.call('terminal.agentStatus',{'terminal':handle}).get('agentStatus') or {}
+            observed = self.rpc.call('terminal.agentStatus',{'terminal':handle,
+                'expectedIncarnationId':fresh['incarnation']}).get('agentStatus') or {}
             observed_status = observed.get('status') or observed
             observed_state = observed_status if isinstance(observed_status,str) else observed_status.get('state')
             if observed_state in ('waiting','permission','asking','approval','needs-input'):
@@ -935,16 +951,28 @@ class OrcaAdapter:
             if previous_exit and previous_exit.get('exit_kind')!=kind:return False
             exited=dict(stop,exit_kind=kind)
             if phase=='quit-codex':journal('orca-exit-confirmed',exited)
-        elif phase in ('resume-process','resume-process-created','verify-account','verify-account-intent',
-                'verify-account-sent','orca-destination-verified','send-continuation','continuation-accepted'):
+        elif phase in ORCA_STARTUP_PHASES:
             pane=operation.get('orca_target_panes',{}).get(sid)
             if not pane:return False
             destination=pathlib.Path(target['orca_home'])/'sessions'/pathlib.Path(original['path']).relative_to(
                 pathlib.Path(original['home'])/'sessions')
-            goal=operation.get('orca_destination_goals',{}).get(sid,stop.get('pause_receipt'))
+            # Preserve explicit None for chats that had no Goal. Older
+            # journals can recover a quota-limited Goal from the original
+            # stop instead of treating a missing pause receipt as no Goal.
+            prepared=operation.get('orca_preserved_goals',{})
+            verified=operation.get('orca_destination_goals',{})
+            if sid in verified:
+                goal=verified[sid]
+            elif sid in prepared:
+                goal=prepared[sid]
+            else:
+                goal=stop.get('pause_receipt')
+                if goal is None and original.get('_goal') is not None:
+                    goal=self.verify_source_stop(original,stop)
             if phase not in ('orca-destination-verified','send-continuation','continuation-accepted'):
                 self._status_request_id=(operation.get('metadata') or {}).get('request_id')
-                self._status_already_sent=phase=='verify-account-sent'
+                # Raw terminal writes have no reliable replay on old hosts.
+                self._status_already_sent=phase in ('verify-account-intent','verify-account-sent')
                 try:self.verify_destination(original,pane,target,destination,journal)
                 finally:
                     self._status_request_id=None;self._status_already_sent=False

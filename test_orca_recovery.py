@@ -381,6 +381,33 @@ class OrcaRecovery(unittest.TestCase):
     def test_existing_goal_is_resumed_with_budget_preserved(self):self.run_case(goal=True)
     def test_goal_resume_menu_is_confirmed_in_the_verified_pane(self):
         self.run_case(goal=True,goal_menu='resume')
+
+    def test_restart_during_account_verification_preserves_quota_limited_goal(self):
+        from unittest.mock import Mock
+
+        for checkpoint in ('verify-account-intent','verify-account-sent'):
+            with self.subTest(checkpoint=checkpoint), tempfile.TemporaryDirectory() as folder:
+                root=pathlib.Path(folder)
+                f=NativeFixture(root,goal=True)
+                a=module.OrcaAdapter(object(),f)
+                goal=f.original['_goal']
+                stop={'session':'chat','turn':'old-turn','event_pos':10,'status':'failed','pause_receipt':None}
+                operation={'phase':checkpoint,'metadata':{'session':'chat','request_id':'previous-write'},
+                    'orca_recovery_context':{'chat':f.original},'orca_stop_receipts':{'chat':stop},
+                    'orca_target_panes':{'chat':{'terminal':'pane','incarnation':'inc'}}}
+                def verify(*_):
+                    self.assertTrue(a._status_already_sent)
+                    self.assertEqual(a._status_request_id,'previous-write')
+                a.verify_destination=Mock(side_effect=verify)
+                a.continue_destination=Mock()
+                with patch.object(module,'read_transcript',f.transcript),patch.object(module,'read_goal',f.read_goal):
+                    self.assertTrue(a.reconcile_handoff(operation,f.target,Mock()))
+                    self.assertEqual(a.continue_destination.call_args.args[-2],goal)
+                    a.continue_destination.reset_mock()
+                    f.goals[f.original['home']]['status']='paused'
+                    with self.assertRaises(module.OrcaHandoffSuperseded):
+                        a.reconcile_handoff(operation,f.target,Mock())
+                    a.continue_destination.assert_not_called()
     def test_goal_resume_menu_drawn_over_existing_transcript_is_confirmed(self):
         self.run_case(goal=True,goal_menu='overlay')
     def test_delayed_quit_is_reconciled_without_repeating_quit(self):

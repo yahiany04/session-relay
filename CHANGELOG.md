@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.33
+
+- Retire old handoffs after verifying that a replacement Orca pane has started newer work in the same chat and workspace.
+- Preserve the Goal across a relay restart during destination verification. Check the exact pane and require an empty prompt before sending a status command.
+- Keep polling other chats when a pane disappears and avoid repeated outgoing quota checks after shutdown.
+
 ## 1.0.32
 
 - Finish a stuck Codex shutdown on Windows after checking the original pane, quit footer, stopped turn, Goal, and exact childless Codex process. Wait for exit before relaunching the chat.

@@ -90,6 +90,39 @@ class Monitor(unittest.TestCase):
                     self.assertEqual(row['turn_id'],'new')
                 finally:c.refresh_pool.shutdown(wait=True)
 
+    def test_recreated_orca_owner_retires_verification_for_an_older_goal(self):
+        original={'id':'chat','turn_id':'old','model':'model','effort':'high',
+            'worktree':'work','tab_id':'tab','leaf_id':'leaf','cwd':'workspace',
+            'terminal':'old-pane','incarnation':'old-inc','account_key':'active',
+            'approval_policy':'never','sandbox_policy':{'type':'danger-full-access'},
+            '_goal':{'goal_id':'old-goal'}}
+        operation={'id':'stale-startup','app':'orca','state':'needs-attention',
+            'phase':'verify-account-sent','sessions':['chat'],'updated_at':1000,'target':'other',
+            'orca_recovery_context':{'chat':original},'orca_stop_receipts':{'chat':{'turn':'old'}},
+            'orca_target_panes':{'chat':{'terminal':'old-pane','incarnation':'old-inc'}}}
+        row=dict(original,terminal='new-pane',incarnation='new-inc',status='idle',goal_status='blocked',
+            _goal={'goal_id':'new-goal'},turn_id='new-turn',_started_turn_id='new-turn',
+            _context_turn_id='new-turn',_turn_started_at_ms=1000001,connected=True,supported=True)
+        self.assertTrue(controller.orca_startup_superseded(operation,[row]))
+        for changed in ({'_turn_started_at_ms':1000000},{'incarnation':'old-inc'},
+                {'terminal':'old-pane'},{'leaf_id':'elsewhere'},{'model':'other'},
+                {'_started_turn_id':'old'},{'connected':False}):
+            self.assertFalse(controller.orca_startup_superseded(operation,[dict(row,**changed)]),changed)
+        self.assertFalse(controller.orca_startup_superseded(operation,[row,row]))
+        with tempfile.TemporaryDirectory() as folder:
+            root=pathlib.Path(folder);(root/'operations').mkdir();path=root/'operations/stale-startup.json'
+            path.write_text(json.dumps(operation));accounts=Accounts()
+            cfg={'orca':{'enabled':True,'sessions':['chat']},'codex':{'enabled':False}}
+            with patch.object(controller,'LOCALDATA',root),patch.object(controller,'STATUS',root/'status.json'),patch.object(controller,'JOURNAL',root/'journal.json'),patch.object(controller,'config',return_value=cfg),patch.object(controller.Controller,'refresh_accounts',return_value=None):
+                adapter=Adapter([row])
+                c=controller.Controller(accounts,{'orca':adapter,'codex':Adapter([])})
+                try:
+                    c.cycle()
+                    self.assertFalse(c.unresolved)
+                    self.assertEqual(json.loads(path.read_text())['state'],'reconciled-new-orca-owner')
+                    self.assertEqual(row['_goal']['goal_id'],'new-goal')
+                finally:c.refresh_pool.shutdown(wait=True)
+
     def test_missing_selected_owner_reopens_once_per_minute_across_restart(self):
         with tempfile.TemporaryDirectory() as folder:
             root=pathlib.Path(folder);now=[1000.0];accounts=Accounts();accounts.current_desktop_key=lambda:'active'
