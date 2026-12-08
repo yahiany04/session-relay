@@ -247,6 +247,38 @@ class OrcaRecovery(unittest.TestCase):
             exited.return_value=True
             self.assertEqual(adapter.wait_for_shell_exit('pane','inc','chat',timeout=3,shutdown_process=receipt),'shell')
 
+    def test_stale_resume_echo_requires_an_independent_empty_shell(self):
+        from unittest.mock import Mock
+
+        footer=['Token usage: total=123','To continue this session, run:',
+            'codex resume chat','Or run codex resume and select Chat.']
+        rendered={'source':'screen','tail':footer+['PS C:\\repo> codex resume']}
+        native={'source':'screen','tail':footer+['PS C:\\repo>']}
+        agent={'isRunningAgent':False}
+        shell={'foregroundProcess':'powershell.exe','childProcessEvidence':'children',
+            'foregroundProcessEvidence':{'reason':'windows_ssh_foreground_unavailable'}}
+        def call(method,params):
+            self.assertEqual(params['expectedIncarnationId'],'inc')
+            if method=='terminal.read':return {'terminal':rendered if params.get('screen') else native}
+            if method=='terminal.inspectProcess':return {'process':shell}
+            if method=='terminal.isRunningAgent':return agent
+            if method=='terminal.wait':raise module.RpcError('timeout','Terminal stays open')
+            self.fail(method)
+        rpc=Mock();rpc.call.side_effect=call
+        adapter=module.OrcaAdapter(object(),rpc)
+        receipt={'pid':123,'started':456}
+        with patch.object(module.time,'sleep'),patch.object(module.time,'monotonic',side_effect=itertools.count().__next__), \
+                patch.object(module,'shutdown_process_exited',return_value=True) as exited:
+            for obj,key,value in ((rendered,'draft','user input'),(native,'tail',rendered['tail']),
+                    (agent,'isRunningAgent',True),(shell,'foregroundProcess','codex.exe')):
+                with self.subTest(key=key),patch.dict(obj,{key:value}),self.assertRaises(module.OrcaExitUnverified):
+                    adapter.wait_for_shell_exit('pane','inc','chat',timeout=2,shutdown_process=receipt)
+            exited.return_value=False
+            with self.assertRaises(module.OrcaExitUnverified):
+                adapter.wait_for_shell_exit('pane','inc','chat',timeout=2,shutdown_process=receipt)
+            exited.return_value=True
+            self.assertEqual(adapter.wait_for_shell_exit('pane','inc','chat',timeout=2,shutdown_process=receipt),'shell')
+
     def test_quit_waits_for_the_composer_without_recording_a_write(self):
         from unittest.mock import Mock
 

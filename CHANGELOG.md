@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.39
+
+- Verify the returned PowerShell prompt from Orca's native output when the renderer still shows an old Resume echo. Require the recorded Codex process to have exited and the pane to report no running agent.
+
 ## 1.0.38
 
 - Pick another saved account if the original destination runs out before the chat relaunches, including while the old Codex process is exiting.

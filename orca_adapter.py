@@ -161,6 +161,13 @@ def quit_footer_visible(screen, sid):
         and footer[3].startswith('Or run codex resume and select '))
 
 
+def rendered_resume_echo(screen, sid):
+    rows=[row.strip() for row in screen.get('tail',[]) if row.strip()]
+    if not rows or not quit_footer_visible(dict(screen,tail=rows[:-1]),sid):return None
+    match=re.fullmatch(r'(PS .+>)\s+codex resume',rows[-1],re.I)
+    return match.group(1) if match else None
+
+
 class OrcaAdapter:
     def __init__(self, accounts, rpc=None):
         self.accounts = accounts
@@ -360,6 +367,7 @@ class OrcaAdapter:
 
     def wait_for_shell_exit(self, terminal, incarnation, sid, timeout=30, *, shutdown_process=None):
         deadline = time.monotonic() + timeout
+        pane={'terminal':terminal,'expectedIncarnationId':incarnation}
         while time.monotonic() < deadline:
             time.sleep(.5)
             screen = self.rpc.call('terminal.read', {'terminal':terminal,
@@ -382,6 +390,16 @@ class OrcaAdapter:
                 # Orca can keep the departed Codex marked as foreground on this
                 # transport. Confirm the original process exited independently.
                 return 'shell'
+            echo_prompt=rendered_resume_echo(screen,sid) if shutdown_process else None
+            if (echo_prompt and process and (process.get('foregroundProcessEvidence') or {}).get('reason')
+                    =='windows_ssh_foreground_unavailable'
+                    and str(process.get('foregroundProcess','')).lower() in ('powershell','powershell.exe','pwsh','pwsh.exe')
+                    and shutdown_process_exited(shutdown_process)):
+                native=self.rpc.call('terminal.read',{**pane,'limit':3500})['terminal']
+                last=next((row.strip() for row in reversed(native.get('tail',[])) if row.strip()),'')
+                if (last==echo_prompt and shell_exit_confirmed(native,sid)
+                        and self.rpc.call('terminal.isRunningAgent',pane).get('isRunningAgent') is False):
+                    return 'shell'
             # Some managed panes run Codex as the root process. Its exit footer
             # is then the last output and there will never be a PS prompt.
             try:
@@ -450,9 +468,7 @@ class OrcaAdapter:
         if quit_footer_visible(screen,sid) or shell_exit_confirmed(screen,sid):return True
         # The renderer can retain a bare resume echo after the verified
         # footer while the original foreground process is still unwinding.
-        rows=[row.strip() for row in screen.get('tail',[]) if row.strip()]
-        if not rows or not re.fullmatch(r'PS .+>\s+codex resume',rows[-1],re.I):return False
-        return quit_footer_visible(dict(screen,tail=rows[:-1]),sid)
+        return bool(rendered_resume_echo(screen,sid))
 
     def replace_exited_pane(self, original, fresh, target, destination, command, journal):
         if not all(original.get(k) for k in ('worktree','tab_id','leaf_id')):
