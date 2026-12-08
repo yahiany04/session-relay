@@ -411,24 +411,25 @@ class OrcaAdapter:
                 or not isinstance(evidence.get('capturedAgeMs'),(int,float))
                 or not 0<=evidence['capturedAgeMs']<=2000):
             return False
-        detached_view=not quit_footer_visible(screen,sid)
-        if detached_view and not self.shutdown_footer_in_native_view(screen,sid,pane,operation,evidence):
+        native=self.rpc.call('terminal.agentStatus',pane).get('agentStatus') or {}
+        status=native.get('status')
+        if status not in ('idle','working','running') or native.get('isRunningAgent') is not True:
             return False
-        if detached_view:
+        needs_native_footer=status!='idle' or not quit_footer_visible(screen,sid)
+        if needs_native_footer and not self.shutdown_footer_in_native_view(screen,sid,pane,operation,evidence):
+            return False
+        if needs_native_footer:
             owner=self.get(sid)
             if (not owner or owner.get('waiting') or owner.get('terminal')!=stop['terminal']
                     or owner.get('incarnation')!=stop['incarnation'] or owner.get('turn_id')!=stop['turn']):
                 return False
-        native=self.rpc.call('terminal.agentStatus',pane).get('agentStatus') or {}
-        if native.get('status')!='idle' or native.get('isRunningAgent') is not True:
-            return False
         process=find_shutdown_process(sid)
         quit_time=operation['updated_at']
         if not process or process['started']>=int(quit_time*10_000_000)+116_444_736_000_000_000:
             return False
         self.verify_source_stop(original,stop)
         final=self.rpc.call('terminal.read',screen_args)['terminal']
-        if not (self.shutdown_footer_in_native_view(final,sid,pane,operation,evidence) if detached_view
+        if not (self.shutdown_footer_in_native_view(final,sid,pane,operation,evidence) if needs_native_footer
                 else quit_footer_visible(final,sid)):
             return False
         journal('quit-codex',{**metadata,'shutdown_process':process})
@@ -436,7 +437,7 @@ class OrcaAdapter:
 
     def shutdown_footer_in_native_view(self, screen, sid, pane, operation, evidence):
         if (evidence.get('reason')!='windows_ssh_foreground_unavailable'
-                or not shell_exit_confirmed(screen,sid)):
+                or screen.get('source')!='screen' or screen.get('draft')):
             return False
         terminal=self.rpc.call('terminal.show',pane)['terminal']
         last_output=terminal.get('lastOutputAt')
@@ -445,7 +446,13 @@ class OrcaAdapter:
                 or not isinstance(quit_at,(int,float)) or not 0<=last_output-quit_at*1000<=30_000):
             return False
         native=self.rpc.call('terminal.read',{**pane,'limit':3500})['terminal']
-        return quit_footer_visible(native,sid)
+        if not quit_footer_visible(native,sid):return False
+        if quit_footer_visible(screen,sid) or shell_exit_confirmed(screen,sid):return True
+        # The renderer can retain a bare resume echo after the verified
+        # footer while the original foreground process is still unwinding.
+        rows=[row.strip() for row in screen.get('tail',[]) if row.strip()]
+        if not rows or not re.fullmatch(r'PS .+>\s+codex resume',rows[-1],re.I):return False
+        return quit_footer_visible(dict(screen,tail=rows[:-1]),sid)
 
     def replace_exited_pane(self, original, fresh, target, destination, command, journal):
         if not all(original.get(k) for k in ('worktree','tab_id','leaf_id')):

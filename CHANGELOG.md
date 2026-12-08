@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.38
+
+- Pick another saved account if the original destination runs out before the chat relaunches, including while the old Codex process is exiting.
+- Reconcile a stale Orca working indicator when the original terminal has already printed the verified quit footer. Wait for a verified shell before sending Resume.
+
 ## 1.0.37
 
 - Use the verified running Orca turn when the terminal still shows a quota banner from before the switch. Keep review notices scoped to selected chats.

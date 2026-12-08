@@ -263,6 +263,40 @@ class QuotaLoop(unittest.TestCase):
             self.assertEqual(adapter.calls,[('rotate',['chat'],'newly-saved')])
             self.assertFalse(c.unresolved)
 
+    def test_orca_retargets_after_quit_before_the_first_launch(self):
+        for phase in ('quit-codex','orca-exit-confirmed','preserve-session','resume-process'):
+            with self.subTest(phase=phase),self.environment('orca') as (c,accounts,adapter,root,_cfg):
+                source=accounts.records[0]
+                accounts.records += [dict(source,key=key,orca_id='native-'+key) for key in ('depleted','ready')]
+                accounts.find=lambda key:next((r for r in accounts.records if r['key']==key),None)
+                accounts.quotas.update(depleted=accounts.quota(0,200),ready=accounts.quota(20,300))
+                row=adapter.rows[0]
+                row.update(terminal='pane',incarnation='inc',status='running')
+                stop={'session':'chat','terminal':'pane','incarnation':'inc','turn':row['turn_id']}
+                operation=dict(id='pending',app='orca',state='waiting',phase=phase,
+                    sessions=['chat'],outgoing=source['key'],target='depleted',metadata={'session':'chat'},
+                    orca_recovery_context={'chat':dict(row)},orca_stop_receipts={'chat':stop})
+                if phase=='resume-process':operation['orca_target_panes']={'chat':{'terminal':'pane','incarnation':'inc'}}
+                c.unresolved.append(operation)
+                checked=[]
+                def reconcile(saved,target,journal):
+                    self.assertEqual(saved['phase'],phase)
+                    self.assertEqual(saved['orca_stop_receipts']['chat'],stop)
+                    self.assertEqual(target['key'],'ready')
+                    checked.append(target['key'])
+                    return False
+                adapter.reconcile_handoff=reconcile
+                c.cycle()
+                if phase=='resume-process':
+                    self.assertEqual(checked,[])
+                    self.assertEqual(operation['target'],'depleted')
+                else:
+                    self.assertEqual(checked,['ready'])
+                    self.assertEqual(operation['target'],'ready')
+                    durable=json.loads((root/'journal.json').read_text())
+                    self.assertEqual(durable['orca_stop_receipts']['chat'],stop)
+                    self.assertEqual(durable['target'],'ready')
+
     def test_orca_detached_legacy_handoff_reports_review_not_allowance_wait(self):
         with self.environment('orca') as (c,accounts,adapter,root,cfg):
             weekly=dict(accounts.records[0],key='weekly',orca_id='native-weekly',label='Weekly')

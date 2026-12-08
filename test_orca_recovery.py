@@ -191,11 +191,12 @@ class OrcaRecovery(unittest.TestCase):
         evidence={'ptyId':'pane','ptyIncarnationId':'inc','capturedAgeMs':200,
             'reason':'windows_ssh_foreground_unavailable'}
         native={'source':'screen','tail':footer}
+        agent={'status':'idle','isRunningAgent':True}
         def call(method,params):
             self.assertEqual(params['expectedIncarnationId'],'inc')
             if method=='terminal.read':return {'terminal':screen if params.get('screen') else native}
             if method=='terminal.show':return {'terminal':terminal}
-            if method=='terminal.agentStatus':return {'agentStatus':{'status':'idle','isRunningAgent':True}}
+            if method=='terminal.agentStatus':return {'agentStatus':agent}
             if method=='terminal.inspectProcess':return {'process':{'foregroundProcess':'codex',
                 'foregroundExitWatched':True,'foregroundProcessEvidence':evidence}}
             self.fail(method)
@@ -213,7 +214,12 @@ class OrcaRecovery(unittest.TestCase):
                 with self.subTest(key=key),patch.dict(obj,{key:value}):
                     self.assertFalse(adapter.close_stalled_quit(original,stop,operation,journal))
             terminate.assert_not_called()
-            self.assertTrue(adapter.close_stalled_quit(original,stop,operation,journal))
+            with patch.dict(screen,{'tail':footer+['PS C:\\repo> unrelated command']}), \
+                    patch.dict(agent,{'status':'working'}):
+                self.assertFalse(adapter.close_stalled_quit(original,stop,operation,journal))
+            with patch.dict(screen,{'tail':footer+['PS C:\\repo> codex resume']}), \
+                    patch.dict(agent,{'status':'working'}):
+                self.assertTrue(adapter.close_stalled_quit(original,stop,operation,journal))
             terminate.assert_called_once_with(process)
             self.assertEqual(journal.call_args.args[1]['shutdown_process'],process)
 

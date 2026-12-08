@@ -12,7 +12,7 @@ from auto_continue import AutoContinue, stopped_chat
 CONFIG = LOCALDATA / 'config.json'
 STATUS = LOCALDATA / 'status.json'
 JOURNAL = LOCALDATA / 'journal.json'
-VERSION = '1.0.37'
+VERSION = '1.0.38'
 
 def config():
     try: return load_json(CONFIG)
@@ -1275,10 +1275,12 @@ class Controller:
                     quota=self.accounts.probe(target,home=target.get('orca_home')) if target else {}
                     sid=operation['sessions'][0]
                     returning=operation.get('returning_from_weekly')
-                    if phase=='orca-awaiting-turn' and (
+                    can_retarget=(phase in ('orca-awaiting-turn',*ORCA_EXIT_PHASES)
+                        and not operation.get('orca_target_panes'))
+                    if can_retarget and (
                             not available(quota,0) or returning and weekly_fallback(quota)):
-                        # Waiting has not stopped, paused, or launched a chat.
-                        # A different saved login can take over this intent.
+                        # No destination has been launched. Preserve the source
+                        # receipts and refresh the login for the first launch.
                         uncertain={record['key'] for record in self.accounts.records
                             if self.orca_account_waiting(sid,record['key'],self.accounts.quotas.get(record['key'],{}))}
                         replacement,_=choose_destination(self.accounts,app,operation.get('outgoing'),
@@ -1308,7 +1310,8 @@ class Controller:
                     source_recoverable=(current_source and (phase=='orca-awaiting-turn'
                         or current_source.get('status')!='running')
                         and (needs_switch(current_source,outgoing_quota,0) or depleted(outgoing_quota,0)))
-                    quota_ok=available(quota,0) or phase in ('send-continuation','continuation-accepted')
+                    quota_ok=(available(quota,0) and not (can_retarget and returning and weekly_fallback(quota))
+                        or phase in ('send-continuation','continuation-accepted'))
                     if post_quit and any(
                             row['id']==operation['sessions'][0] and (
                                 row.get('waiting') or row.get('status')=='running' and
